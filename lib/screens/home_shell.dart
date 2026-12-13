@@ -41,6 +41,40 @@ class _HomeShellState extends State<HomeShell> {
   static const String _androidChromeUa =
       'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
   static const String _iosSafariAppName = 'Version/18.0 Mobile/15E148 Safari/604.1';
+  static const String _headlessNoKeyboardUserScript = r'''
+(function() {
+  try {
+    window.__ELDIRU_DISABLE_KEYBOARD__ = true;
+    var origFocus = HTMLElement.prototype.focus;
+    HTMLElement.prototype.focus = function() {
+      try {
+        var tag = (this.tagName || '').toUpperCase();
+        var editable = tag === 'INPUT' || tag === 'TEXTAREA' || this.isContentEditable || (this.getAttribute && this.getAttribute('contenteditable') === 'true');
+        if (editable) return;
+      } catch (_) {}
+      if (origFocus) return origFocus.apply(this, arguments);
+    };
+    var applyInputModeNone = function(root) {
+      try {
+        var els = (root || document).querySelectorAll('textarea, input:not([type="file"]), [contenteditable="true"]');
+        for (var i = 0; i < els.length; i++) {
+          if (els[i].getAttribute('inputmode') !== 'none') {
+            els[i].setAttribute('inputmode', 'none');
+          }
+        }
+      } catch (_) {}
+    };
+    if (typeof MutationObserver !== 'undefined') {
+      new MutationObserver(function() { applyInputModeNone(document); }).observe(
+        document.documentElement || document,
+        { childList: true, subtree: true }
+      );
+    }
+    if (document.readyState !== 'loading') applyInputModeNone(document);
+    else document.addEventListener('DOMContentLoaded', function() { applyInputModeNone(document); });
+  } catch (_) {}
+})();
+''';
   static const String _aiKeepAliveUserScript = r'''
 (function() {
   if (!/gemini\.google\.com|antigravity\.google\.com/i.test(location.hostname || '')) return;
@@ -264,6 +298,11 @@ class _HomeShellState extends State<HomeShell> {
       initialUserScripts: UnmodifiableListView<UserScript>([
         UserScript(
           source: _aiKeepAliveUserScript,
+          injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+          forMainFrameOnly: false,
+        ),
+        UserScript(
+          source: _headlessNoKeyboardUserScript,
           injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
           forMainFrameOnly: false,
         ),
@@ -959,6 +998,7 @@ class _HomeShellState extends State<HomeShell> {
 
   Future<void> _runModeSimple({bool autoFill = true}) async {
     if (_aiLive.running) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     if (!_isQuizPage) {
       _showSnack('Masuk ke halaman pengerjaan kuis (attempt.php) terlebih dahulu untuk memakai Mode Simple.');
       return;

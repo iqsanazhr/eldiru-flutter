@@ -210,9 +210,7 @@
 
   function clickButtonReliably(btn) {
     if (!btn) return false;
-    try {
-      btn.focus?.();
-    } catch (_) {}
+    // Never call btn.focus() — prevents iOS WKWebView from waking the software keyboard
     for (const evtName of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
       try {
         btn.dispatchEvent(new PointerEvent(evtName, { bubbles: true, cancelable: true, view: window }));
@@ -250,12 +248,13 @@
   function setEditorTextSafely(editor, text) {
     if (!editor || !document.contains(editor)) return false;
     const targetText = String(text || '');
-    try {
-      editor.click?.();
-    } catch (_) {}
-    try {
-      editor.focus?.();
-    } catch (_) {}
+    // Suppress iOS software keyboard popup during background/automated DOM injection:
+    // avoid editor.click(), editor.focus(), execCommand(), and window.getSelection().addRange().
+    if (window.__ELDIRU_DISABLE_KEYBOARD__) {
+      try {
+        editor.setAttribute('inputmode', 'none');
+      } catch (_) {}
+    }
 
     if (editor.tagName === 'TEXTAREA') {
       const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
@@ -272,46 +271,20 @@
       return true;
     }
 
-    let execWorked = false;
-    if (targetText.length <= 1200) {
-      try {
-        const sel = window.getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(editor);
-        sel?.removeAllRanges();
-        sel?.addRange(range);
-        document.execCommand('selectAll', false, null);
-        execWorked = document.execCommand('insertText', false, targetText);
-      } catch (_) {
-        execWorked = false;
+    const frag = document.createDocumentFragment();
+    const lines = targetText.split('\n');
+    for (const line of lines) {
+      const p = document.createElement('p');
+      if (line) {
+        p.textContent = line;
+      } else {
+        p.appendChild(document.createElement('br'));
       }
+      frag.appendChild(p);
     }
-
-    if (!execWorked || !verifyEditorHasPrompt(editor, targetText)) {
-      const frag = document.createDocumentFragment();
-      const lines = targetText.split('\n');
-      for (const line of lines) {
-        const p = document.createElement('p');
-        if (line) {
-          p.textContent = line;
-        } else {
-          p.appendChild(document.createElement('br'));
-        }
-        frag.appendChild(p);
-      }
-      while (editor.firstChild) editor.removeChild(editor.firstChild);
-      editor.appendChild(frag);
-      editor.classList?.remove('ql-blank');
-    }
-
-    try {
-      const sel = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(editor);
-      range.collapse(false);
-      sel?.removeAllRanges();
-      sel?.addRange(range);
-    } catch (_) {}
+    while (editor.firstChild) editor.removeChild(editor.firstChild);
+    editor.appendChild(frag);
+    editor.classList?.remove('ql-blank');
 
     const richHost = editor.closest?.('rich-textarea');
     try {
@@ -337,9 +310,9 @@
 
   function nudgeEditorForAngular(editor) {
     if (!editor) return;
+    // Never call editor.focus() here — this runs every 280ms and would pop the iOS keyboard
     try {
       editor.classList?.remove('ql-blank');
-      editor.focus?.();
       editor.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: '' }));
     } catch (_) {}
     editor.dispatchEvent(new Event('input', { bubbles: true }));
@@ -614,7 +587,6 @@
 
     if (!triggered) {
       try {
-        editor?.focus?.();
         const pasteEvt = new ClipboardEvent('paste', {
           bubbles: true,
           cancelable: true,
