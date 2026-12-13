@@ -1,5 +1,3 @@
-import 'dart:ui';
-
 import 'package:flutter/material.dart';
 
 import '../core/theme/app_colors.dart';
@@ -86,19 +84,17 @@ class EldiruSplitNavBar extends StatelessWidget {
                 ),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(32),
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.92),
-                        borderRadius: BorderRadius.circular(32),
-                        border: Border.all(
-                          color: AppColors.ink.withOpacity(0.08),
-                          width: 0.8,
-                        ),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xF7FFFFFF),
+                      borderRadius: BorderRadius.circular(32),
+                      border: Border.all(
+                        color: AppColors.ink.withOpacity(0.08),
+                        width: 0.8,
                       ),
-                      child: Row(
+                    ),
+                    child: Row(
                         children: List.generate(eldiruSplitTabs.length, (index) {
                           final tab = eldiruSplitTabs[index];
                           final isSelected = index == currentIndex;
@@ -152,7 +148,6 @@ class EldiruSplitNavBar extends StatelessWidget {
                         }),
                       ),
                     ),
-                  ),
                 ),
               ),
             ),

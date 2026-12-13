@@ -101,13 +101,16 @@ class _HomeShellState extends State<HomeShell> {
 })();
 ''';
 
-  InAppWebViewSettings _buildPlatformWebViewSettings({bool keepAliveInBackground = false}) {
+  InAppWebViewSettings _buildPlatformWebViewSettings({
+    bool keepAliveInBackground = false,
+    bool useShouldOverrideUrlLoading = false,
+  }) {
     final isIos = !kIsWeb && Platform.isIOS;
     final isAndroid = !kIsWeb && Platform.isAndroid;
     return InAppWebViewSettings(
       userAgent: isIos ? '' : _androidChromeUa,
       applicationNameForUserAgent: isIos ? _iosSafariAppName : '',
-      useShouldOverrideUrlLoading: true,
+      useShouldOverrideUrlLoading: useShouldOverrideUrlLoading,
       javaScriptEnabled: true,
       incognito: false,
       cacheEnabled: true,
@@ -160,12 +163,22 @@ class _HomeShellState extends State<HomeShell> {
   bool _eldiruSkillAutoWatch = false;
   String? _activeSkillToolBanner;
 
-  // WebView controllers (kept alive inside IndexedStack)
+  // Background headless Gemini WebView (lives in native keyWindow outside Flutter's PlatformView compositor
+  // so it NEVER causes iOS Impeller flicker or blank WebView bugs, while staying awake across ALL tabs!)
+  HeadlessInAppWebView? _geminiHeadlessWeb;
   InAppWebViewController? _eldiruWebCtrl;
-  InAppWebViewController? _geminiWebCtrl;
-  InAppWebViewController? _agyRemoteWebCtrl;
+  InAppWebViewController? _geminiHeadlessCtrl;
+  InAppWebViewController? _aiOverlayCtrl;
+  bool _eldiruWebActivated = false;
+  double _eldiruLoadProgress = 0;
+  String? _eldiruWebError;
 
-  InAppWebViewController? get _activeAiWebCtrl => _aiWebSurface == 1 ? _agyRemoteWebCtrl : _geminiWebCtrl;
+  InAppWebViewController? get _activeAiWebCtrl {
+    if (_showRawAiWebOverlay && _aiOverlayCtrl != null) {
+      return _aiOverlayCtrl;
+    }
+    return _geminiHeadlessCtrl ?? _aiOverlayCtrl;
+  }
   String get _activeAiWebLabel => _aiWebSurface == 1 ? 'Antigravity Remote' : 'Gemini Web';
   String _currentEldiruUrl = 'https://eldiru.unsoed.ac.id/my/';
   String _lastSafeEldiruUrl = 'https://eldiru.unsoed.ac.id/my/';
@@ -222,7 +235,78 @@ class _HomeShellState extends State<HomeShell> {
     _geminiApiKeyCtrl.dispose();
     _geminiApiModelCtrl.dispose();
     _extraNotesCtrl.dispose();
+    unawaited(_disposeHeadlessGeminiWeb());
     super.dispose();
+  }
+
+  Future<void> _disposeHeadlessGeminiWeb() async {
+    final h = _geminiHeadlessWeb;
+    _geminiHeadlessWeb = null;
+    _geminiHeadlessCtrl = null;
+    if (h != null) {
+      try {
+        await h.dispose();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _ensureHeadlessGeminiWeb() async {
+    if (!widget.enableWebViews || kIsWeb || _aiConfig.provider == AiProviderType.geminiApi) return;
+    if (_geminiHeadlessWeb != null) return;
+
+    final headless = HeadlessInAppWebView(
+      initialSize: const Size(390, 800),
+      initialUrlRequest: URLRequest(url: WebUri(_aiConfig.geminiWebUrl)),
+      initialSettings: _buildPlatformWebViewSettings(
+        keepAliveInBackground: true,
+        useShouldOverrideUrlLoading: true,
+      ),
+      initialUserScripts: UnmodifiableListView<UserScript>([
+        UserScript(
+          source: _aiKeepAliveUserScript,
+          injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+          forMainFrameOnly: false,
+        ),
+      ]),
+      shouldOverrideUrlLoading: (ctrl, nav) => _handleAiShouldOverrideUrlLoading(ctrl, nav, isGeminiSurface: true),
+      onWebViewCreated: (ctrl) {
+        _geminiHeadlessCtrl = ctrl;
+        _registerAiJsHandlers(ctrl);
+      },
+      onWebContentProcessDidTerminate: (ctrl) {
+        unawaited(ctrl.reload());
+      },
+      onLoadStop: (ctrl, _) async {
+        await _onAiWebLoadStop(ctrl, isGeminiSurface: true);
+      },
+    );
+    _geminiHeadlessWeb = headless;
+    try {
+      await headless.run();
+    } catch (_) {}
+  }
+
+  void _syncHeadlessGeminiSession() {
+    if (!widget.enableWebViews || kIsWeb) return;
+    if (_geminiHeadlessWeb == null) {
+      unawaited(_ensureHeadlessGeminiWeb());
+    } else {
+      unawaited(_geminiHeadlessCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(_aiConfig.geminiWebUrl))));
+    }
+  }
+
+  void _openWebEldiruTab({String? url, bool? fullscreen}) {
+    final targetUrl = (url != null && url.isNotEmpty) ? url : _currentEldiruUrl;
+    final wasActivated = _eldiruWebActivated;
+    setState(() {
+      _tabIndex = 2;
+      _eldiruWebActivated = true;
+      _currentEldiruUrl = targetUrl;
+      if (fullscreen != null) _isEldiruFullscreen = fullscreen;
+    });
+    if (wasActivated && url != null && url.isNotEmpty) {
+      unawaited(_eldiruWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(targetUrl))));
+    }
   }
 
   Future<void> _bootstrap() async {
@@ -247,6 +331,9 @@ class _HomeShellState extends State<HomeShell> {
       _geminiApiKeyCtrl.text = cfg.geminiApiKey;
       _geminiApiModelCtrl.text = cfg.geminiApiModel;
     });
+    if (_authenticated) {
+      unawaited(_ensureHeadlessGeminiWeb());
+    }
 
     if (!_authenticated) {
       final saved = await _portalService.loadSavedCredentials();
@@ -310,9 +397,14 @@ class _HomeShellState extends State<HomeShell> {
     } catch (_) {}
   }
 
-  Future<String> _checkGeminiWebAuthStatus({bool autoRedirectIfNotLoggedIn = true}) async {
+  Future<String> _checkGeminiWebAuthStatus({
+    bool autoRedirectIfNotLoggedIn = true,
+    InAppWebViewController? ctrlOverride,
+  }) async {
     if (!widget.enableWebViews || kIsWeb || _aiConfig.provider == AiProviderType.geminiApi) return 'skipped';
-    final ctrl = _geminiWebCtrl;
+    final ctrl = ctrlOverride ??
+        (_showRawAiWebOverlay && _aiWebSurface == 0 ? _aiOverlayCtrl : null) ??
+        _geminiHeadlessCtrl;
     if (ctrl == null) return 'skipped';
     try {
       if (_geminiMobileBridgeJs.isEmpty) {
@@ -338,6 +430,7 @@ class _HomeShellState extends State<HomeShell> {
           if (wasOverlayLogin) _showRawAiWebOverlay = false;
         });
         if (wasOverlayLogin) {
+          _syncHeadlessGeminiSession();
           _showSnack('Akun Google Gemini Web terhubung!');
         }
       } else {
@@ -373,8 +466,9 @@ class _HomeShellState extends State<HomeShell> {
       ]) {
         await cm.deleteCookies(url: WebUri(origin)).catchError((_) => false);
       }
-      await _geminiWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(_aiConfig.geminiWebUrl)));
-      await _agyRemoteWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(_agyRemoteUrl)));
+      final targetOverlayUrl = _aiWebSurface == 1 ? _agyRemoteUrl : _aiConfig.geminiWebUrl;
+      await _aiOverlayCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(targetOverlayUrl)));
+      await _geminiHeadlessCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(_aiConfig.geminiWebUrl)));
       _showSnack('Cookie Gemini & Antigravity Remote dibersihkan. Silakan login ulang akun Google.');
     } catch (_) {}
   }
@@ -387,6 +481,7 @@ class _HomeShellState extends State<HomeShell> {
       _checkingAutoLogin = false;
       _studentName = res.displayName;
     });
+    unawaited(_ensureHeadlessGeminiWeb());
     _loadAcademicOverview();
   }
 
@@ -998,7 +1093,10 @@ class _HomeShellState extends State<HomeShell> {
     String prompt, {
     List<CourseContextFile>? extraAttachments,
   }) async {
-    final ctrl = _activeAiWebCtrl ?? _geminiWebCtrl ?? _agyRemoteWebCtrl;
+    if (_geminiHeadlessWeb == null && widget.enableWebViews && !kIsWeb) {
+      await _ensureHeadlessGeminiWeb();
+    }
+    final ctrl = _activeAiWebCtrl;
     if (ctrl == null) {
       throw Exception('Sesi $_activeAiWebLabel belum siap. Ketuk menu ⋮ → Login Web Gemini untuk masuk akun Google.');
     }
@@ -1122,8 +1220,8 @@ class _HomeShellState extends State<HomeShell> {
     _geminiSolveAborted = true;
     _elapsedTicker?.cancel();
     if (_pendingGeminiWebCompleter != null && !_pendingGeminiWebCompleter!.isCompleted) {
-      _geminiWebCtrl?.evaluateJavascript(source: 'window.__eldiruGeminiAbort && window.__eldiruGeminiAbort();');
-      _agyRemoteWebCtrl?.evaluateJavascript(source: 'window.__eldiruGeminiAbort && window.__eldiruGeminiAbort();');
+      _geminiHeadlessCtrl?.evaluateJavascript(source: 'window.__eldiruGeminiAbort && window.__eldiruGeminiAbort();');
+      _aiOverlayCtrl?.evaluateJavascript(source: 'window.__eldiruGeminiAbort && window.__eldiruGeminiAbort();');
       _pendingGeminiWebCompleter!.completeError(Exception('Proses $_activeAiWebLabel dibatalkan.'));
     }
     setState(() {
@@ -1529,7 +1627,11 @@ class _HomeShellState extends State<HomeShell> {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      backgroundColor: Colors.white,
+      clipBehavior: Clip.antiAlias,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
       builder: (ctx) {
         return StatefulBuilder(
           builder: (ctx, setSheetState) {
@@ -1567,19 +1669,15 @@ class _HomeShellState extends State<HomeShell> {
               }
             }
 
-            return Container(
-              margin: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-              padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(28),
-                boxShadow: AppColors.copilotCardShadow,
-              ),
+            return Material(
+              color: Colors.white,
               child: SafeArea(
                 top: false,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.74),
-                  child: Column(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.74),
+                    child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -1813,6 +1911,7 @@ class _HomeShellState extends State<HomeShell> {
                   ),
                 ),
               ),
+            ),
             );
           },
         );
@@ -1897,201 +1996,61 @@ class _HomeShellState extends State<HomeShell> {
     }
 
     final isGeminiFullscreenTab = _tabIndex == 1 && !_isEldiruFullscreen;
-    final showAiOverlay = _tabIndex == 1 && _showRawAiWebOverlay && !_isEldiruFullscreen;
-    final bottomInset = MediaQuery.of(context).padding.bottom;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: (isGeminiFullscreenTab && !showAiOverlay) || _isEldiruFullscreen
-          ? SystemUiOverlayStyle.dark
-          : SystemUiOverlayStyle.light,
+      value: isGeminiFullscreenTab || _isEldiruFullscreen ? SystemUiOverlayStyle.dark : SystemUiOverlayStyle.light,
       child: Scaffold(
         backgroundColor: (isGeminiFullscreenTab || _isEldiruFullscreen) ? Colors.white : AppColors.bgCanvas,
         extendBody: true,
         body: Stack(
           children: [
-            // SLOT 0 (PERMANENT, NEVER OFFSTAGE, NEVER REPARENTED, NEVER DESTROYED IN FULLSCREEN):
-            // Persistent Gemini Web & Antigravity Remote engine kept live across ALL tabs so prompts never freeze!
-            Positioned.fill(
-              child: SafeArea(
-                bottom: false,
-                child: Padding(
-                  padding: EdgeInsets.only(
-                    top: showAiOverlay ? 46 : 0,
-                    bottom: 84 + bottomInset,
-                  ),
-                  child: ExcludeSemantics(
-                    excluding: !showAiOverlay,
-                    child: IgnorePointer(
-                      ignoring: !showAiOverlay,
-                      child: IndexedStack(
-                        index: _aiWebSurface,
-                        children: [
-                          _buildAiWebSurfaceView(
-                            url: _aiConfig.geminiWebUrl,
-                            placeholderText:
-                                'Gemini Web Engine (gemini.google.com/app)\nLogin sekali akun Google di sini — lalu kembali ke Chat Gemini 1:1.',
-                            onCreated: (ctrl) => _geminiWebCtrl = ctrl,
-                            isGeminiSurface: true,
-                          ),
-                          _buildAiWebSurfaceView(
-                            url: _agyRemoteUrl,
-                            placeholderText:
-                                'Antigravity Remote Cloud (antigravity.google.com/remote)\nRemote Conversations langsung di Cloud Google dengan akun Google yang sama.',
-                            onCreated: (ctrl) => _agyRemoteWebCtrl = ctrl,
-                            isGeminiSurface: false,
-                          ),
-                        ],
-                      ),
+            if (!_isEldiruFullscreen && !isGeminiFullscreenTab)
+              Container(
+                height: 255,
+                decoration: const BoxDecoration(gradient: AppColors.atmosphericHeader),
+              ),
+            SafeArea(
+              bottom: false,
+              child: Column(
+                children: [
+                  if (!_isEldiruFullscreen && !isGeminiFullscreenTab && _tabIndex != 0) _buildTopHeader(),
+                  if (!_isEldiruFullscreen && (_aiLive.running || _aiLive.error != null))
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 0, 14, 2),
+                      child: LiveAiStatusCard(state: _aiLive, onAbort: _abortAiRun),
+                    ),
+                  Expanded(
+                    child: IndexedStack(
+                      index: _isEldiruFullscreen ? 2 : _tabIndex,
+                      children: [
+                        _buildNativeDashboardTab(),
+                        _buildRealGeminiWebTab(),
+                        _buildPortalWebViewTab(fullscreen: _isEldiruFullscreen),
+                        _buildAiSettingsTab(),
+                      ],
                     ),
                   ),
-                ),
+                ],
               ),
             ),
-
-            // SLOT 1 (Opaque foreground app chrome covering Slot 0 unless Raw Gemini Login / Antigravity Remote overlay is open)
-            if (!showAiOverlay)
-              Positioned.fill(
-                child: Container(
-                  color: (isGeminiFullscreenTab || _isEldiruFullscreen) ? Colors.white : AppColors.bgCanvas,
-                  child: Stack(
-                    children: [
-                      if (!_isEldiruFullscreen && !isGeminiFullscreenTab)
-                        Container(
-                          height: 255,
-                          decoration: const BoxDecoration(gradient: AppColors.atmosphericHeader),
-                        ),
-                      SafeArea(
-                        bottom: false,
-                        child: Column(
-                          children: [
-                            if (!_isEldiruFullscreen && !isGeminiFullscreenTab && _tabIndex != 0) _buildTopHeader(),
-                            if (!_isEldiruFullscreen && (_aiLive.running || _aiLive.error != null))
-                              Padding(
-                                padding: const EdgeInsets.fromLTRB(14, 0, 14, 2),
-                                child: LiveAiStatusCard(state: _aiLive, onAbort: _abortAiRun),
-                              ),
-                            Expanded(
-                              child: IndexedStack(
-                                index: _isEldiruFullscreen ? 2 : _tabIndex,
-                                children: [
-                                  _buildNativeDashboardTab(),
-                                  _buildRealGeminiWebTab(),
-                                  _buildPortalWebViewTab(fullscreen: _isEldiruFullscreen),
-                                  _buildAiSettingsTab(),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (_isEldiruFullscreen)
-                        Positioned(
-                          top: MediaQuery.of(context).padding.top + 6,
-                          right: 6,
-                          child: Tooltip(
-                            message: 'Keluar Fullscreen',
-                            child: EmilPressableScale(
-                              pressedScale: 0.90,
-                              onTap: () => setState(() => _isEldiruFullscreen = false),
-                              child: Container(
-                                width: 30,
-                                height: 30,
-                                decoration: BoxDecoration(
-                                  color: AppColors.inkDark.withOpacity(0.62),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(color: Colors.white.withOpacity(0.28), width: 0.7),
-                                ),
-                                child: const Icon(Icons.fullscreen_exit_rounded, size: 16, color: Colors.white),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-
-            // SLOT 2 (Slim Icon-Only Top Bar when Raw Login Web Gemini / Antigravity Remote overlay is open)
-            if (showAiOverlay)
+            if (_isEldiruFullscreen)
               Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: Container(
-                  color: Colors.white,
-                  child: SafeArea(
-                    bottom: false,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          height: 46,
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            border: Border(bottom: BorderSide(color: AppColors.ink.withOpacity(0.08), width: 0.7)),
-                          ),
-                          child: Row(
-                            children: [
-                              IconButton(
-                                tooltip: 'Kembali ke Chat',
-                                visualDensity: VisualDensity.compact,
-                                onPressed: () => setState(() {
-                                  _userDismissedGeminiLogin = true;
-                                  _showRawAiWebOverlay = false;
-                                }),
-                                icon: const Icon(Icons.arrow_back_rounded, size: 20, color: AppColors.blueTop),
-                              ),
-                              const Spacer(),
-                              IconButton(
-                                tooltip: _aiWebSurface == 0 ? 'Buka AGY Remote' : 'Buka Gemini Web',
-                                visualDensity: VisualDensity.compact,
-                                onPressed: () => setState(() => _aiWebSurface = _aiWebSurface == 0 ? 1 : 0),
-                                icon: Icon(
-                                  _aiWebSurface == 0 ? Icons.cloud_outlined : Icons.auto_awesome_rounded,
-                                  size: 20,
-                                  color: AppColors.blueTop,
-                                ),
-                              ),
-                              IconButton(
-                                tooltip: 'Reset Cookie & Muat Ulang',
-                                visualDensity: VisualDensity.compact,
-                                onPressed: _resetGeminiWebSession,
-                                icon: const Icon(Icons.refresh_rounded, size: 20, color: AppColors.inkMuted),
-                              ),
-                            ],
-                          ),
-                        ),
-                        if (_activeSkillToolBanner != null)
-                          Container(
-                            margin: const EdgeInsets.fromLTRB(14, 6, 14, 0),
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                            decoration: BoxDecoration(
-                              color: AppColors.inkDark.withOpacity(0.92),
-                              borderRadius: BorderRadius.circular(999),
-                              boxShadow: AppColors.copilotCardShadow,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const SizedBox(
-                                  width: 14,
-                                  height: 14,
-                                  child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    _activeSkillToolBanner!,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w700),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                      ],
+                top: MediaQuery.of(context).padding.top + 6,
+                right: 6,
+                child: Tooltip(
+                  message: 'Keluar Fullscreen',
+                  child: EmilPressableScale(
+                    pressedScale: 0.90,
+                    onTap: () => setState(() => _isEldiruFullscreen = false),
+                    child: Container(
+                      width: 30,
+                      height: 30,
+                      decoration: BoxDecoration(
+                        color: AppColors.inkDark.withOpacity(0.62),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white.withOpacity(0.28), width: 0.7),
+                      ),
+                      child: const Icon(Icons.fullscreen_exit_rounded, size: 16, color: Colors.white),
                     ),
                   ),
                 ),
@@ -2112,6 +2071,10 @@ class _HomeShellState extends State<HomeShell> {
                   ? 'Buka Eldiru Skill Bridge (Hubungkan Gemini ke Eldiru)'
                   : 'Buka Web Eldiru Fullscreen (Cookies Sama)'),
           onTabSelected: (i) {
+            if (i == 2) {
+              _openWebEldiruTab();
+              return;
+            }
             setState(() {
               _tabIndex = i;
               if (i == 1 &&
@@ -2136,17 +2099,11 @@ class _HomeShellState extends State<HomeShell> {
             } else if (_tabIndex == 1) {
               _openEldiruSkillSheet();
             } else {
-              setState(() {
-                _tabIndex = 2;
-                _isEldiruFullscreen = true;
-              });
+              _openWebEldiruTab(fullscreen: true);
             }
           },
           onFullscreenToggle: () {
-            setState(() {
-              _tabIndex = 2;
-              _isEldiruFullscreen = !_isEldiruFullscreen;
-            });
+            _openWebEldiruTab(fullscreen: !_isEldiruFullscreen);
           },
         ),
       ),
@@ -2160,6 +2117,12 @@ class _HomeShellState extends State<HomeShell> {
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
           if (_tabIndex == 2) ...[
+            _buildTopCircleIcon(
+              tooltip: 'Muat Ulang Web Eldiru',
+              onTap: () => _eldiruWebCtrl?.reload(),
+              child: const Icon(Icons.refresh_rounded, size: 17, color: Colors.white),
+            ),
+            const SizedBox(width: 8),
             _buildTopCircleIcon(
               tooltip: 'Fullscreen Web Eldiru',
               onTap: () => setState(() => _isEldiruFullscreen = true),
@@ -2239,10 +2202,17 @@ class _HomeShellState extends State<HomeShell> {
           ),
           child: Stack(
             children: [
-              if (widget.enableWebViews && !kIsWeb)
+              if (widget.enableWebViews && !kIsWeb && _eldiruWebActivated)
                 InAppWebView(
+                  key: const ValueKey('eldiru_portal_webview'),
                   initialUrlRequest: URLRequest(url: WebUri(_currentEldiruUrl)),
-                  initialSettings: _buildPlatformWebViewSettings(),
+                  initialSettings: _buildPlatformWebViewSettings(
+                    keepAliveInBackground: false,
+                    useShouldOverrideUrlLoading: false,
+                  ),
+                  onWebContentProcessDidTerminate: (ctrl) {
+                    unawaited(ctrl.reload());
+                  },
                   onWebViewCreated: (ctrl) {
                     _eldiruWebCtrl = ctrl;
                     ctrl.addJavaScriptHandler(
@@ -2259,10 +2229,29 @@ class _HomeShellState extends State<HomeShell> {
                       },
                     );
                   },
+                  onLoadStart: (_, url) {
+                    if (!mounted) return;
+                    setState(() {
+                      _eldiruLoadProgress = 0.12;
+                      _eldiruWebError = null;
+                    });
+                  },
+                  onProgressChanged: (_, progress) {
+                    if (!mounted) return;
+                    setState(() => _eldiruLoadProgress = (progress / 100.0).clamp(0.0, 1.0));
+                  },
+                  onReceivedError: (_, request, error) {
+                    if (request.isForMainFrame == true && mounted) {
+                      setState(() => _eldiruWebError = error.description);
+                    }
+                  },
                   onLoadStop: (ctrl, url) async {
                     final urlStr = url?.toString() ?? '';
-                    if (urlStr.isNotEmpty) {
-                      setState(() => _currentEldiruUrl = urlStr);
+                    if (mounted) {
+                      setState(() {
+                        _eldiruLoadProgress = 1.0;
+                        if (urlStr.isNotEmpty) _currentEldiruUrl = urlStr;
+                      });
                     }
                     if (EldiruPortalService.isLoginRedirectUrl(urlStr)) {
                       await _handleWebViewSessionExpired(ctrl);
@@ -2283,6 +2272,54 @@ class _HomeShellState extends State<HomeShell> {
                       'Portal Eldiru WebView (eldiru.unsoed.ac.id)\nAktif otomatis di perangkat Android & iOS.',
                       textAlign: TextAlign.center,
                       style: TextStyle(color: AppColors.inkMuted, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ),
+              if (widget.enableWebViews && !kIsWeb && _eldiruWebActivated && _eldiruLoadProgress > 0 && _eldiruLoadProgress < 0.99)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: LinearProgressIndicator(
+                    value: _eldiruLoadProgress,
+                    minHeight: 3,
+                    color: AppColors.bluePrimary,
+                    backgroundColor: AppColors.blueSoft,
+                  ),
+                ),
+              if (widget.enableWebViews && !kIsWeb && _eldiruWebError != null)
+                Positioned.fill(
+                  child: Container(
+                    color: Colors.white,
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(Icons.wifi_off_rounded, size: 38, color: AppColors.inkMuted),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'Halaman Web Eldiru gagal dimuat',
+                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: AppColors.ink),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          _eldiruWebError!,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 12, color: AppColors.inkMuted),
+                        ),
+                        const SizedBox(height: 14),
+                        FilledButton.icon(
+                          onPressed: () {
+                            setState(() {
+                              _eldiruWebError = null;
+                              _eldiruLoadProgress = 0.1;
+                            });
+                            _eldiruWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(_currentEldiruUrl)));
+                          },
+                          icon: const Icon(Icons.refresh_rounded, size: 17),
+                          label: const Text('Muat Ulang Eldiru'),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -2323,12 +2360,7 @@ class _HomeShellState extends State<HomeShell> {
         ],
       ),
       onRefresh: _loadAcademicOverview,
-      onOpenFullscreenWeb: () {
-        setState(() {
-          _tabIndex = 2;
-          _isEldiruFullscreen = true;
-        });
-      },
+      onOpenFullscreenWeb: () => _openWebEldiruTab(fullscreen: true),
       onOpenContextTab: () {
         setState(() => _tabIndex = 3);
       },
@@ -2338,31 +2370,24 @@ class _HomeShellState extends State<HomeShell> {
         if (task.url.contains('/mod/assign/')) {
           _openAssignmentDetail(task.url, courseName: task.courseName);
         } else {
-          setState(() {
-            _tabIndex = 2;
-            _currentEldiruUrl = task.url;
-          });
-          _eldiruWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(task.url)));
+          _openWebEldiruTab(url: task.url);
         }
       },
       onOpenAssignmentByUrl: (url, courseName) => _openAssignmentDetail(url, courseName: courseName),
       onCloseAssignmentDetail: () => setState(() => _selectedAssignmentDetail = null),
       onAnalyzeAssignmentWithAi: _analyzeAssignmentInGeminiWeb,
-      onOpenUrlInWebEldiru: (url) {
-        setState(() {
-          _tabIndex = 2;
-          _currentEldiruUrl = url;
-        });
-        _eldiruWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
-      },
+      onOpenUrlInWebEldiru: (url) => _openWebEldiruTab(url: url),
       onAttachMaterialToContext: _attachEldiruMaterialToContext,
       onSummarizeMaterialWithAi: _summarizeMaterialWithAi,
     );
   }
 
-  /// Tab 1 foreground: 1:1 Native Google Gemini Mobile Chat UI (powered invisibly by Slot 0's
-  /// permanent Gemini Web & Antigravity Remote WebViews so nothing ever freezes or gets Offstage!)
+  /// Tab 1: Shows clean 1:1 Native Google Gemini Chat (zero PlatformViews!), OR when the user
+  /// opens Google Login / Antigravity Remote, renders a single visible overlay WebView.
   Widget _buildRealGeminiWebTab() {
+    if (_showRawAiWebOverlay) {
+      return _buildRawAiWebOverlayView();
+    }
     final ongoingCount = _upcomingAssignments.where((t) => !t.isCompleted).length;
     final urgentCount = _upcomingAssignments.where((t) => !t.isCompleted && (t.isUrgentH3 || t.isOverdue)).length;
 
@@ -2407,19 +2432,11 @@ class _HomeShellState extends State<HomeShell> {
             'Modul pemilihan kelompok dilindungi Group Selection Guard — buka manual lewat Web Eldiru.',
             isError: true,
           );
-          setState(() {
-            _tabIndex = 2;
-            _currentEldiruUrl = url;
-          });
-          _eldiruWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
+          _openWebEldiruTab(url: url);
           return;
         }
         if (url.contains('eldiru.unsoed.ac.id')) {
-          setState(() {
-            _tabIndex = 2;
-            _currentEldiruUrl = url;
-          });
-          _eldiruWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
+          _openWebEldiruTab(url: url);
         } else {
           Clipboard.setData(ClipboardData(text: url));
           _showSnack('Tautan disalin: $url');
@@ -2428,168 +2445,273 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  Widget _buildAiWebSurfaceView({
-    required String url,
-    required String placeholderText,
-    required ValueChanged<InAppWebViewController> onCreated,
-    bool isGeminiSurface = false,
-  }) {
-    if (!widget.enableWebViews || kIsWeb) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Text(
-            placeholderText,
-            textAlign: TextAlign.center,
-            style: const TextStyle(color: AppColors.inkMuted, fontWeight: FontWeight.w600),
+  Widget _buildRawAiWebOverlayView() {
+    final bottomInset = MediaQuery.of(context).padding.bottom;
+    final isGemini = _aiWebSurface == 0;
+    final url = isGemini ? _aiConfig.geminiWebUrl : _agyRemoteUrl;
+    final placeholderText = isGemini
+        ? 'Gemini Web Engine (gemini.google.com/app)\nLogin sekali akun Google di sini — lalu kembali ke Chat Gemini 1:1.'
+        : 'Antigravity Remote Cloud (antigravity.google.com/remote)\nRemote Conversations langsung di Cloud Google dengan akun Google yang sama.';
+
+    return Container(
+      color: Colors.white,
+      child: Column(
+        children: [
+          Container(
+            height: 46,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              border: Border(bottom: BorderSide(color: AppColors.ink.withOpacity(0.08), width: 0.7)),
+            ),
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: 'Kembali ke Chat',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () {
+                    setState(() {
+                      _userDismissedGeminiLogin = true;
+                      _showRawAiWebOverlay = false;
+                      _aiOverlayCtrl = null;
+                    });
+                    _syncHeadlessGeminiSession();
+                  },
+                  icon: const Icon(Icons.arrow_back_rounded, size: 20, color: AppColors.blueTop),
+                ),
+                const Spacer(),
+                IconButton(
+                  tooltip: isGemini ? 'Buka AGY Remote' : 'Buka Gemini Web',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => setState(() => _aiWebSurface = isGemini ? 1 : 0),
+                  icon: Icon(
+                    isGemini ? Icons.cloud_outlined : Icons.auto_awesome_rounded,
+                    size: 20,
+                    color: AppColors.blueTop,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Reset Cookie & Muat Ulang',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _resetGeminiWebSession,
+                  icon: const Icon(Icons.refresh_rounded, size: 20, color: AppColors.inkMuted),
+                ),
+              ],
+            ),
+          ),
+          if (_activeSkillToolBanner != null)
+            Container(
+              margin: const EdgeInsets.fromLTRB(14, 6, 14, 4),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: AppColors.inkDark.withOpacity(0.92),
+                borderRadius: BorderRadius.circular(999),
+                boxShadow: AppColors.copilotCardShadow,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _activeSkillToolBanner!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: Padding(
+              padding: EdgeInsets.only(bottom: 84 + bottomInset),
+              child: !widget.enableWebViews || kIsWeb
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          placeholderText,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: AppColors.inkMuted, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    )
+                  : InAppWebView(
+                      key: ValueKey('ai_overlay_surface_$_aiWebSurface'),
+                      initialUrlRequest: URLRequest(url: WebUri(url)),
+                      initialSettings: _buildPlatformWebViewSettings(
+                        keepAliveInBackground: false,
+                        useShouldOverrideUrlLoading: true,
+                      ),
+                      initialUserScripts: UnmodifiableListView<UserScript>([
+                        UserScript(
+                          source: _aiKeepAliveUserScript,
+                          injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                          forMainFrameOnly: false,
+                        ),
+                      ]),
+                      shouldOverrideUrlLoading: (ctrl, nav) =>
+                          _handleAiShouldOverrideUrlLoading(ctrl, nav, isGeminiSurface: isGemini),
+                      onWebViewCreated: (ctrl) {
+                        _aiOverlayCtrl = ctrl;
+                        _registerAiJsHandlers(ctrl);
+                      },
+                      onWebContentProcessDidTerminate: (ctrl) => unawaited(ctrl.reload()),
+                      onLoadStop: (ctrl, _) => _onAiWebLoadStop(ctrl, isGeminiSurface: isGemini),
+                    ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<NavigationActionPolicy?> _handleAiShouldOverrideUrlLoading(
+    InAppWebViewController ctrl,
+    NavigationAction navigationAction, {
+    required bool isGeminiSurface,
+  }) async {
+    final uri = navigationAction.request.url;
+    if (uri == null) return NavigationActionPolicy.ALLOW;
+    final urlStr = uri.toString();
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+
+    // 1. Block custom app-opening schemes (googlegemini://, googleapp://, gemini://, itms-apps://, intent://)
+    //    and App Store / Play Store redirects so iOS NEVER kicks the user out to the native Gemini app!
+    final isWebScheme = scheme == 'http' || scheme == 'https' || scheme == 'about' || scheme == 'blob' || scheme == 'data';
+    final isStoreOrAppBounce = host.contains('apps.apple.com') ||
+        host.contains('itunes.apple.com') ||
+        host.contains('play.google.com') ||
+        host == 'goo.gle' ||
+        host.endsWith('.app.goo.gl');
+    if (!isWebScheme || isStoreOrAppBounce) {
+      if (isGeminiSurface) {
+        final fallback = _aiConfig.geminiWebUrl;
+        _programmaticAiUrl = fallback;
+        unawaited(ctrl.loadUrl(urlRequest: URLRequest(url: WebUri(fallback))));
+      }
+      return NavigationActionPolicy.CANCEL;
+    }
+
+    // 2. On iOS WKWebView, Universal Links (e.g., accounts.google.com -> https://gemini.google.com/app)
+    //    launch the installed native Gemini iPhone app if allowed directly.
+    //    Cancelling once and loading via programmatic ctrl.loadUrl() keeps it 100% inside WKWebView!
+    if (!kIsWeb &&
+        Platform.isIOS &&
+        isGeminiSurface &&
+        navigationAction.isForMainFrame &&
+        (navigationAction.request.method ?? 'GET').toUpperCase() == 'GET' &&
+        (host == 'gemini.google.com' || host.endsWith('.gemini.google.com'))) {
+      if (_programmaticAiUrl == urlStr) {
+        _programmaticAiUrl = null;
+        return NavigationActionPolicy.ALLOW;
+      }
+      _programmaticAiUrl = urlStr;
+      unawaited(
+        ctrl.loadUrl(
+          urlRequest: URLRequest(
+            url: uri,
+            headers: navigationAction.request.headers,
           ),
         ),
       );
+      return NavigationActionPolicy.CANCEL;
     }
-    return InAppWebView(
-      initialUrlRequest: URLRequest(url: WebUri(url)),
-      initialSettings: _buildPlatformWebViewSettings(keepAliveInBackground: true),
-      initialUserScripts: UnmodifiableListView<UserScript>([
-        UserScript(
-          source: _aiKeepAliveUserScript,
-          injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-          forMainFrameOnly: false,
-        ),
-      ]),
-      shouldOverrideUrlLoading: (ctrl, navigationAction) async {
-        final uri = navigationAction.request.url;
-        if (uri == null) return NavigationActionPolicy.ALLOW;
-        final urlStr = uri.toString();
-        final scheme = uri.scheme.toLowerCase();
-        final host = uri.host.toLowerCase();
 
-        // 1. Block custom app-opening schemes (googlegemini://, googleapp://, gemini://, itms-apps://, intent://)
-        //    and App Store / Play Store redirects so iOS NEVER kicks the user out to the native Gemini app!
-        final isWebScheme = scheme == 'http' || scheme == 'https' || scheme == 'about' || scheme == 'blob' || scheme == 'data';
-        final isStoreOrAppBounce = host.contains('apps.apple.com') ||
-            host.contains('itunes.apple.com') ||
-            host.contains('play.google.com') ||
-            host == 'goo.gle' ||
-            host.endsWith('.app.goo.gl');
-        if (!isWebScheme || isStoreOrAppBounce) {
-          if (isGeminiSurface) {
-            final fallback = _aiConfig.geminiWebUrl;
-            _programmaticAiUrl = fallback;
-            unawaited(ctrl.loadUrl(urlRequest: URLRequest(url: WebUri(fallback))));
-          }
-          return NavigationActionPolicy.CANCEL;
-        }
+    return NavigationActionPolicy.ALLOW;
+  }
 
-        // 2. On iOS WKWebView, Universal Links (e.g., accounts.google.com -> https://gemini.google.com/app)
-        //    launch the installed native Gemini iPhone app if allowed directly.
-        //    Cancelling once and loading via programmatic ctrl.loadUrl() keeps it 100% inside WKWebView!
-        if (!kIsWeb &&
-            Platform.isIOS &&
-            isGeminiSurface &&
-            navigationAction.isForMainFrame &&
-            (navigationAction.request.method ?? 'GET').toUpperCase() == 'GET' &&
-            (host == 'gemini.google.com' || host.endsWith('.gemini.google.com'))) {
-          if (_programmaticAiUrl == urlStr) {
-            _programmaticAiUrl = null;
-            return NavigationActionPolicy.ALLOW;
-          }
-          _programmaticAiUrl = urlStr;
-          unawaited(
-            ctrl.loadUrl(
-              urlRequest: URLRequest(
-                url: uri,
-                headers: navigationAction.request.headers,
-              ),
-            ),
-          );
-          return NavigationActionPolicy.CANCEL;
-        }
-
-        return NavigationActionPolicy.ALLOW;
-      },
-      onWebViewCreated: (ctrl) {
-        onCreated(ctrl);
-        ctrl.addJavaScriptHandler(
-          handlerName: 'onGeminiProgress',
-          callback: (args) {
-            if (args.isNotEmpty && args.first is Map) {
-              final map = Map<String, dynamic>.from(args.first as Map);
-              final txt = (map['statusText'] ?? '').toString();
-              if (txt.isNotEmpty && mounted) {
-                setState(() {
-                  _aiLive = _aiLive.copyWith(statusText: txt);
-                  if (_chatRunning) _chatLiveStatus = txt;
-                });
-                _pushAiLog(txt);
-              }
-            }
-          },
-        );
-        ctrl.addJavaScriptHandler(
-          handlerName: 'onGeminiDone',
-          callback: (args) {
-            if (args.isNotEmpty && args.first is Map) {
-              final map = Map<String, dynamic>.from(args.first as Map);
-              if (map['solveId'] == _activeGeminiSolveId &&
-                  _pendingGeminiWebCompleter != null &&
-                  !_pendingGeminiWebCompleter!.isCompleted) {
-                _pendingGeminiWebCompleter!.complete((map['text'] ?? '').toString());
-              }
-            }
-          },
-        );
-        ctrl.addJavaScriptHandler(
-          handlerName: 'onGeminiError',
-          callback: (args) {
-            if (args.isNotEmpty && args.first is Map) {
-              final map = Map<String, dynamic>.from(args.first as Map);
-              if (map['solveId'] == _activeGeminiSolveId &&
-                  _pendingGeminiWebCompleter != null &&
-                  !_pendingGeminiWebCompleter!.isCompleted) {
-                _pendingGeminiWebCompleter!.completeError(
-                  Exception((map['error'] ?? 'AI Web gagal.').toString()),
-                );
-              }
-            }
-          },
-        );
-        ctrl.addJavaScriptHandler(
-          handlerName: 'onEldiruSkillToolCall',
-          callback: (args) {
-            if (args.isNotEmpty && args.first is Map) {
-              final map = Map<String, dynamic>.from(args.first as Map);
-              final tool = (map['tool'] ?? '').toString();
-              final toolArgs = map['args'] is Map
-                  ? Map<String, dynamic>.from(map['args'] as Map)
-                  : <String, dynamic>{};
-              if (tool.isNotEmpty) {
-                unawaited(_handleEldiruSkillToolCall(tool, toolArgs));
-              }
-            }
-          },
-        );
-      },
-      onLoadStop: (ctrl, _) async {
-        if (_geminiMobileBridgeJs.isEmpty) {
-          _geminiMobileBridgeJs = await rootBundle.loadString('assets/js/gemini-web-mobile-bridge.js');
-        }
-        if (_geminiMobileBridgeJs.isNotEmpty) {
-          await ctrl.evaluateJavascript(source: _geminiMobileBridgeJs);
-          await ctrl.evaluateJavascript(
-            source:
-                'window.__eldiruSkillSetAutoWatch && window.__eldiruSkillSetAutoWatch(${_eldiruSkillAutoWatch ? "true" : "false"});',
-          );
-        }
-        if (isGeminiSurface) {
-          for (final waitMs in const [450, 1200, 1800]) {
-            await Future<void>.delayed(Duration(milliseconds: waitMs));
-            if (!mounted) return;
-            final reason = await _checkGeminiWebAuthStatus(autoRedirectIfNotLoggedIn: _tabIndex == 1);
-            if (reason != 'unverified' || _geminiWebLoggedIn) break;
+  void _registerAiJsHandlers(InAppWebViewController ctrl) {
+    ctrl.addJavaScriptHandler(
+      handlerName: 'onGeminiProgress',
+      callback: (args) {
+        if (args.isNotEmpty && args.first is Map) {
+          final map = Map<String, dynamic>.from(args.first as Map);
+          final txt = (map['statusText'] ?? '').toString();
+          if (txt.isNotEmpty && mounted) {
+            setState(() {
+              _aiLive = _aiLive.copyWith(statusText: txt);
+              if (_chatRunning) _chatLiveStatus = txt;
+            });
+            _pushAiLog(txt);
           }
         }
       },
     );
+    ctrl.addJavaScriptHandler(
+      handlerName: 'onGeminiDone',
+      callback: (args) {
+        if (args.isNotEmpty && args.first is Map) {
+          final map = Map<String, dynamic>.from(args.first as Map);
+          if (map['solveId'] == _activeGeminiSolveId &&
+              _pendingGeminiWebCompleter != null &&
+              !_pendingGeminiWebCompleter!.isCompleted) {
+            _pendingGeminiWebCompleter!.complete((map['text'] ?? '').toString());
+          }
+        }
+      },
+    );
+    ctrl.addJavaScriptHandler(
+      handlerName: 'onGeminiError',
+      callback: (args) {
+        if (args.isNotEmpty && args.first is Map) {
+          final map = Map<String, dynamic>.from(args.first as Map);
+          if (map['solveId'] == _activeGeminiSolveId &&
+              _pendingGeminiWebCompleter != null &&
+              !_pendingGeminiWebCompleter!.isCompleted) {
+            _pendingGeminiWebCompleter!.completeError(
+              Exception((map['error'] ?? 'AI Web gagal.').toString()),
+            );
+          }
+        }
+      },
+    );
+    ctrl.addJavaScriptHandler(
+      handlerName: 'onEldiruSkillToolCall',
+      callback: (args) {
+        if (args.isNotEmpty && args.first is Map) {
+          final map = Map<String, dynamic>.from(args.first as Map);
+          final tool = (map['tool'] ?? '').toString();
+          final toolArgs = map['args'] is Map
+              ? Map<String, dynamic>.from(map['args'] as Map)
+              : <String, dynamic>{};
+          if (tool.isNotEmpty) {
+            unawaited(_handleEldiruSkillToolCall(tool, toolArgs));
+          }
+        }
+      },
+    );
+  }
+
+  Future<void> _onAiWebLoadStop(InAppWebViewController ctrl, {required bool isGeminiSurface}) async {
+    if (_geminiMobileBridgeJs.isEmpty) {
+      _geminiMobileBridgeJs = await rootBundle.loadString('assets/js/gemini-web-mobile-bridge.js');
+    }
+    if (_geminiMobileBridgeJs.isNotEmpty) {
+      await ctrl.evaluateJavascript(source: _geminiMobileBridgeJs);
+      await ctrl.evaluateJavascript(
+        source:
+            'window.__eldiruSkillSetAutoWatch && window.__eldiruSkillSetAutoWatch(${_eldiruSkillAutoWatch ? "true" : "false"});',
+      );
+    }
+    if (isGeminiSurface) {
+      for (final waitMs in const [450, 1200, 1800]) {
+        await Future<void>.delayed(Duration(milliseconds: waitMs));
+        if (!mounted) return;
+        final reason = await _checkGeminiWebAuthStatus(
+          autoRedirectIfNotLoggedIn: _tabIndex == 1 && !_showRawAiWebOverlay,
+          ctrlOverride: ctrl,
+        );
+        if (reason != 'unverified' || _geminiWebLoggedIn) break;
+      }
+    }
   }
 
   void _openEldiruSkillSheet() {
@@ -2597,23 +2719,23 @@ class _HomeShellState extends State<HomeShell> {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      backgroundColor: Colors.white,
+      clipBehavior: Clip.antiAlias,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
       builder: (ctx) {
         return StatefulBuilder(
           builder: (ctx, setSheetState) {
-            return Container(
-              margin: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-              padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(28),
-                boxShadow: AppColors.copilotCardShadow,
-              ),
+            return Material(
+              color: Colors.white,
               child: SafeArea(
                 top: false,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.72),
-                  child: SingleChildScrollView(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.72),
+                    child: SingleChildScrollView(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2712,8 +2834,8 @@ class _HomeShellState extends State<HomeShell> {
                               setSheetState(() {});
                               final js =
                                   'window.__eldiruSkillSetAutoWatch && window.__eldiruSkillSetAutoWatch(${v ? "true" : "false"});';
-                              _geminiWebCtrl?.evaluateJavascript(source: js);
-                              _agyRemoteWebCtrl?.evaluateJavascript(source: js);
+                              _geminiHeadlessCtrl?.evaluateJavascript(source: js);
+                              _aiOverlayCtrl?.evaluateJavascript(source: js);
                             },
                           ),
                         ),
@@ -2834,6 +2956,7 @@ class _HomeShellState extends State<HomeShell> {
                   ),
                 ),
               ),
+            ),
             );
           },
         );
