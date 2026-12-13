@@ -850,9 +850,12 @@ class _HomeShellState extends State<HomeShell> {
     required bool autoFilled,
   }) async {
     final safeTitle = quizTitle.trim().isNotEmpty ? quizTitle.trim() : 'Quiz Eldiru';
+    final ctxSummary = _contextFiles.isEmpty
+        ? ''
+        : ' • Lampiran: ${_contextFiles.map((f) => f.name).join(', ')}';
     final userMsg = AcademicChatMessage(
       isUser: true,
-      text: '⚡ Mode Simple — $safeTitle ($totalQuestions soal, $totalPages halaman)',
+      text: '⚡ Mode Simple — $safeTitle ($totalQuestions soal, $totalPages halaman$ctxSummary)',
     );
 
     final buf = StringBuffer();
@@ -1034,7 +1037,7 @@ class _HomeShellState extends State<HomeShell> {
           contextFiles: _contextFiles,
         );
       } else {
-        rawReply = await _solveWithGeminiWebView(prompt);
+        rawReply = await _solveWithGeminiWebView(prompt, startNewChat: true);
       }
 
       final answers = AiOrchestratorService.parseStrictAnswersJson(rawReply);
@@ -1092,6 +1095,7 @@ class _HomeShellState extends State<HomeShell> {
   Future<String> _solveWithGeminiWebView(
     String prompt, {
     List<CourseContextFile>? extraAttachments,
+    bool startNewChat = false,
   }) async {
     if (_geminiHeadlessWeb == null && widget.enableWebViews && !kIsWeb) {
       await _ensureHeadlessGeminiWeb();
@@ -1130,6 +1134,66 @@ class _HomeShellState extends State<HomeShell> {
     }
 
     updateStatus('Menyiapkan $_activeAiWebLabel...');
+
+    // Optional: ensure a clean brand-new chat thread (e.g. Mode Simple) so old chat history/PDFs never bleed over
+    if (startNewChat && _aiConfig.provider == AiProviderType.geminiWeb) {
+      var rawState = await ctrl.evaluateJavascript(
+        source: 'JSON.stringify(window.__eldiruGeminiChatState ? window.__eldiruGeminiChatState() : null)',
+      );
+      Map<String, dynamic> chatState = (rawState is String && rawState.isNotEmpty && rawState != 'null')
+          ? Map<String, dynamic>.from(jsonDecode(rawState) as Map)
+          : <String, dynamic>{};
+
+      if (chatState['isFreshEmpty'] != true && chatState['needsLogin'] != true) {
+        updateStatus('Membuka chat baru di Gemini Web...');
+        final clickRaw = await ctrl.evaluateJavascript(
+          source: 'JSON.stringify(window.__eldiruGeminiClickNewChat ? window.__eldiruGeminiClickNewChat() : null)',
+        );
+        final clickedSpa = clickRaw is String && clickRaw.contains('"clicked":true');
+        var becameFresh = false;
+        if (clickedSpa) {
+          final spaDeadline = DateTime.now().add(const Duration(milliseconds: 1400));
+          while (DateTime.now().isBefore(spaDeadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 240));
+            if (_geminiSolveAborted || _chatAbortRequested) {
+              throw Exception('Proses $_activeAiWebLabel dibatalkan.');
+            }
+            rawState = await ctrl.evaluateJavascript(
+              source: 'JSON.stringify(window.__eldiruGeminiChatState ? window.__eldiruGeminiChatState() : null)',
+            );
+            if (rawState is String && rawState.isNotEmpty && rawState != 'null') {
+              chatState = Map<String, dynamic>.from(jsonDecode(rawState) as Map);
+              if (chatState['isFreshEmpty'] == true) {
+                becameFresh = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!becameFresh) {
+          final targetNewUrl = _aiConfig.geminiWebUrl;
+          _programmaticAiUrl = targetNewUrl;
+          await ctrl.loadUrl(urlRequest: URLRequest(url: WebUri(targetNewUrl)));
+          final reloadDeadline = DateTime.now().add(const Duration(seconds: 12));
+          while (DateTime.now().isBefore(reloadDeadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 280));
+            if (_geminiSolveAborted || _chatAbortRequested) {
+              throw Exception('Proses $_activeAiWebLabel dibatalkan.');
+            }
+            await ctrl.evaluateJavascript(source: _geminiMobileBridgeJs);
+            rawState = await ctrl.evaluateJavascript(
+              source: 'JSON.stringify(window.__eldiruGeminiChatState ? window.__eldiruGeminiChatState() : null)',
+            );
+            if (rawState is String && rawState.isNotEmpty && rawState != 'null') {
+              chatState = Map<String, dynamic>.from(jsonDecode(rawState) as Map);
+              if (chatState['needsLogin'] == true || chatState['isFreshEmpty'] == true) {
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
 
     // Phase 1: Dart-driven editor readiness + atomic injection (never relies on throttled JS setTimeout!)
     var editorReady = false;
@@ -2014,11 +2078,6 @@ class _HomeShellState extends State<HomeShell> {
               child: Column(
                 children: [
                   if (!_isEldiruFullscreen && !isGeminiFullscreenTab && _tabIndex != 0) _buildTopHeader(),
-                  if (!_isEldiruFullscreen && (_aiLive.running || _aiLive.error != null))
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 0, 14, 2),
-                      child: LiveAiStatusCard(state: _aiLive, onAbort: _abortAiRun),
-                    ),
                   Expanded(
                     child: IndexedStack(
                       index: _isEldiruFullscreen ? 2 : _tabIndex,
@@ -2033,6 +2092,15 @@ class _HomeShellState extends State<HomeShell> {
                 ],
               ),
             ),
+            if (!_isEldiruFullscreen && (_aiLive.running || _aiLive.error != null))
+              Positioned(
+                top: MediaQuery.of(context).padding.top + ((_tabIndex == 0 || isGeminiFullscreenTab) ? 8 : 50),
+                left: 14,
+                right: 14,
+                child: RepaintBoundary(
+                  child: LiveAiStatusCard(state: _aiLive, onAbort: _abortAiRun),
+                ),
+              ),
             if (_isEldiruFullscreen)
               Positioned(
                 top: MediaQuery.of(context).padding.top + 6,
@@ -2059,7 +2127,8 @@ class _HomeShellState extends State<HomeShell> {
         ),
         bottomNavigationBar: _isEldiruFullscreen
             ? null
-            : EldiruSplitNavBar(
+            : RepaintBoundary(
+                child: EldiruSplitNavBar(
           currentIndex: _tabIndex,
           isBusy: _aiLive.running,
           primaryIcon: (_tabIndex == 2 && _isQuizPage)
@@ -2106,6 +2175,7 @@ class _HomeShellState extends State<HomeShell> {
             _openWebEldiruTab(fullscreen: !_isEldiruFullscreen);
           },
         ),
+              ),
       ),
     );
   }
@@ -2188,20 +2258,26 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Widget _buildPortalWebViewTab({bool fullscreen = false}) {
-    final radius = fullscreen ? 0.0 : 22.0;
+    // Hindari ClipRRect membungkus UIKitView/PlatformView (InAppWebView): di iOS,
+    // FlutterClippingMaskView + animasi overlay memicu kedip hitam saat repaint.
+    // Inset atas/bawah sebesar radius menjaga WebView berada pada area persegi
+    // murni di dalam kartu putih bersudut membulat tanpa mask clipping native.
+    final radius = fullscreen ? 0.0 : 16.0;
     final bottomInset = MediaQuery.of(context).padding.bottom;
     return Padding(
       padding: fullscreen ? EdgeInsets.zero : EdgeInsets.fromLTRB(12, 0, 12, 92 + bottomInset),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(radius),
-        child: Container(
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(radius),
-            boxShadow: fullscreen ? const [] : AppColors.copilotCardShadow,
-          ),
-          child: Stack(
-            children: [
+      child: Container(
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(radius),
+          boxShadow: fullscreen ? const [] : AppColors.copilotCardShadow,
+        ),
+        child: Column(
+          children: [
+            if (!fullscreen) SizedBox(height: radius),
+            Expanded(
+              child: Stack(
+                children: [
               if (widget.enableWebViews && !kIsWeb && _eldiruWebActivated)
                 InAppWebView(
                   key: const ValueKey('eldiru_portal_webview'),
@@ -2323,8 +2399,11 @@ class _HomeShellState extends State<HomeShell> {
                     ),
                   ),
                 ),
-            ],
-          ),
+                ],
+              ),
+            ),
+            if (!fullscreen) SizedBox(height: radius),
+          ],
         ),
       ),
     );

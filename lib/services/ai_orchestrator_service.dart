@@ -232,6 +232,8 @@ class AiOrchestratorService {
           buf.writeln('[Materi: ${f.name}]');
           buf.writeln(slice);
           buf.writeln();
+        } else {
+          buf.writeln('[File Materi Terlampir: ${f.name} — gunakan isi file lampiran ini sebagai konteks referensi utama]');
         }
       }
       buf.writeln('=== AKHIR KONTEKS MATERI ===');
@@ -316,6 +318,8 @@ class AiOrchestratorService {
           buf.writeln('[Materi: ${f.name}]');
           buf.writeln(slice);
           buf.writeln();
+        } else {
+          buf.writeln('[File Materi Terlampir: ${f.name} — gunakan isi file lampiran ini sebagai konteks referensi utama]');
         }
       }
     }

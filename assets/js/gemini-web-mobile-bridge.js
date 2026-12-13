@@ -230,8 +230,25 @@
     }
   }
 
+  function getPromptVerificationLen(text) {
+    return String(text || '').replace(/[\u00A0\u200B\s]/g, '').length;
+  }
+
+  function verifyEditorHasPrompt(editor, expectedText) {
+    const cleanExpected = String(expectedText || '').replace(/[\u00A0\u200B\s]/g, '');
+    if (!cleanExpected) return true;
+    if (!editor || !document.contains(editor)) return false;
+    const rawActual = editor.tagName === 'TEXTAREA' ? editor.value : editor.textContent;
+    const cleanActual = String(rawActual || '').replace(/[\u00A0\u200B\s]/g, '');
+    const minLen = Math.max(1, Math.floor(cleanExpected.length * 0.85));
+    if (cleanActual.length < minLen) return false;
+    const tailLen = Math.min(20, cleanExpected.length);
+    const tail = cleanExpected.slice(-tailLen);
+    return cleanActual.includes(tail);
+  }
+
   function setEditorTextSafely(editor, text) {
-    if (!editor) return false;
+    if (!editor || !document.contains(editor)) return false;
     const targetText = String(text || '');
     try {
       editor.click?.();
@@ -256,22 +273,22 @@
     }
 
     let execWorked = false;
-    try {
-      const sel = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(editor);
-      sel?.removeAllRanges();
-      sel?.addRange(range);
-      document.execCommand('selectAll', false, null);
-      execWorked = document.execCommand('insertText', false, targetText);
-    } catch (_) {
-      execWorked = false;
+    if (targetText.length <= 1200) {
+      try {
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        document.execCommand('selectAll', false, null);
+        execWorked = document.execCommand('insertText', false, targetText);
+      } catch (_) {
+        execWorked = false;
+      }
     }
 
-    const cleanAfterExec = (editor.textContent || '').replace(/\u00A0/g, ' ').trim();
-    const expectedMin = Math.min(targetText.trim().length, 4);
-    if (!execWorked || cleanAfterExec.length < expectedMin) {
-      while (editor.firstChild) editor.removeChild(editor.firstChild);
+    if (!execWorked || !verifyEditorHasPrompt(editor, targetText)) {
+      const frag = document.createDocumentFragment();
       const lines = targetText.split('\n');
       for (const line of lines) {
         const p = document.createElement('p');
@@ -280,8 +297,10 @@
         } else {
           p.appendChild(document.createElement('br'));
         }
-        editor.appendChild(p);
+        frag.appendChild(p);
       }
+      while (editor.firstChild) editor.removeChild(editor.firstChild);
+      editor.appendChild(frag);
       editor.classList?.remove('ql-blank');
     }
 
@@ -296,9 +315,6 @@
 
     const richHost = editor.closest?.('rich-textarea');
     try {
-      editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
-    } catch (_) {}
-    try {
       editor.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: targetText }));
     } catch (_) {}
     try {
@@ -308,9 +324,6 @@
     }
     editor.dispatchEvent(new Event('input', { bubbles: true }));
     editor.dispatchEvent(new Event('change', { bubbles: true }));
-    try {
-      editor.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: targetText }));
-    } catch (_) {}
     editor.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
     if (richHost) {
       richHost.dispatchEvent(new Event('input', { bubbles: true }));
@@ -319,7 +332,7 @@
     try {
       window.__eldiruFlushFrames?.();
     } catch (_) {}
-    return true;
+    return verifyEditorHasPrompt(editor, targetText);
   }
 
   function nudgeEditorForAngular(editor) {
@@ -534,37 +547,95 @@
     });
   }
 
-  async function tryAttachFiles(attachments, editor) {
-    if (!Array.isArray(attachments) || attachments.length === 0) return;
+  function pickBestFileInput(attachments) {
+    const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+    if (inputs.length === 0) return null;
+    const needsNonImage = (attachments || []).some((a) => {
+      const m = String(a?.mimeType || '').toLowerCase();
+      return m && !m.startsWith('image/');
+    });
+    if (needsNonImage) {
+      const preferred = inputs.find((inp) => {
+        const acc = String(inp.getAttribute('accept') || '').toLowerCase();
+        if (!acc || acc.includes('*/*') || acc.includes('pdf') || acc.includes('application')) return true;
+        return !acc.includes('image/');
+      });
+      if (preferred) return preferred;
+    }
+    return inputs[0];
+  }
+
+  function isAttachmentUploadBusy() {
+    const root =
+      document.querySelector('input-container, .input-area, .input-box, rich-textarea')?.closest?.('form, div[class*="input" i]') ||
+      document;
+    const indicators = root.querySelectorAll(
+      '[role="progressbar"], mat-progress-bar, mat-progress-spinner, [class*="uploading" i], [class*="spinner" i]'
+    );
+    for (const el of indicators) {
+      if (isVisible(el)) return true;
+    }
+    return false;
+  }
+
+  function hasAttachmentChip() {
+    const root =
+      document.querySelector('input-container, .input-area, .input-box, rich-textarea')?.closest?.('form, div[class*="input" i]') ||
+      document;
+    const chips = root.querySelectorAll(
+      'uploader-file-preview, file-preview, [class*="file-preview" i], [data-test-id*="file" i], [aria-label*="Remove file" i], [aria-label*="Hapus file" i]'
+    );
+    for (const el of chips) {
+      if (isVisible(el)) return true;
+    }
+    return false;
+  }
+
+  async function tryAttachFiles(attachments, editor, skipWait = false) {
+    if (!Array.isArray(attachments) || attachments.length === 0) return false;
     const files = attachments
       .filter((a) => a && a.base64Data)
       .map((a) => base64ToFile(a.base64Data, a.name, a.mimeType));
-    if (files.length === 0) return;
+    if (files.length === 0) return false;
 
     const dt = new DataTransfer();
     for (const f of files) dt.items.add(f);
 
-    const fileInput = document.querySelector('input[type="file"]');
+    let triggered = false;
+    const fileInput = pickBestFileInput(attachments);
     if (fileInput) {
       try {
         fileInput.files = dt.files;
         fileInput.dispatchEvent(new Event('input', { bubbles: true }));
         fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-        await sleep(1600);
-        return;
+        triggered = true;
       } catch (_) {}
     }
 
-    try {
-      editor?.focus?.();
-      const pasteEvt = new ClipboardEvent('paste', {
-        bubbles: true,
-        cancelable: true,
-        clipboardData: dt
-      });
-      (editor || document.body).dispatchEvent(pasteEvt);
-      await sleep(1400);
-    } catch (_) {}
+    if (!triggered) {
+      try {
+        editor?.focus?.();
+        const pasteEvt = new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt
+        });
+        (editor || document.body).dispatchEvent(pasteEvt);
+        triggered = true;
+      } catch (_) {}
+    }
+
+    if (triggered && !skipWait) {
+      const start = Date.now();
+      await sleep(1200);
+      while (Date.now() - start < 5200) {
+        if (!isAttachmentUploadBusy() && (hasAttachmentChip() || Date.now() - start >= 2000)) {
+          break;
+        }
+        await sleep(250);
+      }
+    }
+    return triggered;
   }
 
   window.__eldiruGeminiAbort = function () {
@@ -623,6 +694,54 @@
     return { loggedIn: false, reason: 'unverified', url };
   };
 
+  window.__eldiruGeminiChatState = function () {
+    const url = String(window.location.href || '');
+    const path = String(window.location.pathname || '');
+    const auth =
+      typeof window.__eldiruGeminiAuthStatus === 'function' ? window.__eldiruGeminiAuthStatus() : { loggedIn: true };
+    const turnCount =
+      getModelResponseNodes().length +
+      document.querySelectorAll('user-query, .user-query, [data-message-author="user"]').length;
+    const hasChatIdInPath = /^\/(?:u\/\d+\/)?app\/[a-zA-Z0-9_-]{4,}/i.test(path);
+    const busy = typeof isAttachmentUploadBusy === 'function' ? isAttachmentUploadBusy() : false;
+    return {
+      url,
+      path,
+      turnCount,
+      hasChatIdInPath,
+      hasEditor: Boolean(getEditor()),
+      hasBusySpinner: busy,
+      isFreshEmpty: !hasChatIdInPath && turnCount === 0 && Boolean(getEditor()),
+      needsLogin: !auth.loggedIn && (auth.reason === 'auth_page' || auth.reason === 'signin_button_detected')
+    };
+  };
+
+  window.__eldiruGeminiClickNewChat = function () {
+    const selectors = [
+      'button[aria-label*="New chat" i]',
+      'button[aria-label*="Chat baru" i]',
+      'button[aria-label*="Percakapan baru" i]',
+      'a[aria-label*="New chat" i]',
+      'a[aria-label*="Chat baru" i]',
+      'a[aria-label*="Percakapan baru" i]',
+      '[data-test-id="new-chat-button"] button',
+      '[data-test-id="new-chat-button"]',
+      '[data-test-id*="new-chat" i]',
+      'a[href="/app"]',
+      'a[href="/app?"]'
+    ];
+    for (const sel of selectors) {
+      const els = document.querySelectorAll(sel);
+      for (const el of els) {
+        if (isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {
+          clickButtonReliably(el);
+          return { clicked: true, selector: sel };
+        }
+      }
+    }
+    return { clicked: false };
+  };
+
   // ==================== DART-ORCHESTRATED ATOMIC SOLVE MACHINE (IMMUNE TO WEBVIEW SLEEP) ====================
   let activeSolveState = null;
 
@@ -647,36 +766,40 @@
       return { ok: true, editorReady: false };
     }
 
-    if (Array.isArray(attachments) && attachments.length > 0) {
-      await tryAttachFiles(attachments, editor);
-    }
-
+    const hasAttachments = Array.isArray(attachments) && attachments.some((a) => a && a.base64Data);
     const beforeCount = getModelResponseNodes().length;
-    setEditorTextSafely(editor, prompt);
+    const now = Date.now();
+
+    if (hasAttachments) {
+      // Attach files first WITHOUT blocking JS sleep; __eldiruGeminiStep waits for upload completion,
+      // then queries a fresh editor and verifies the full prompt text before ever clicking Send.
+      await tryAttachFiles(attachments, editor, true);
+    } else {
+      setEditorTextSafely(editor, prompt);
+    }
 
     activeSolveState = {
       solveId,
       prompt: String(prompt || ''),
+      hasAttachments,
+      attachDone: !hasAttachments,
+      attachStartedAt: now,
+      textInjectedAt: hasAttachments ? 0 : now,
+      textSettledBeforeClick: false,
       beforeCount,
-      startedAt: Date.now(),
+      startedAt: now,
       clickAttempts: 0,
       lastClickAt: 0,
       sentConfirmed: false,
       lastLen: 0,
-      lastChangeAt: Date.now()
+      lastChangeAt: now
     };
-
-    const sendBtn = getSendButton();
-    if (sendBtn) {
-      activeSolveState.clickAttempts = 1;
-      activeSolveState.lastClickAt = Date.now();
-      clickButtonReliably(sendBtn);
-    }
 
     return {
       ok: true,
       editorReady: true,
-      clickedImmediately: Boolean(sendBtn),
+      clickedImmediately: false,
+      hasAttachments,
       editorLen: getEditorCleanLength(editor)
     };
   };
@@ -695,30 +818,84 @@
     }
 
     const now = Date.now();
+
+    // 0. If PDF/files were attached, wait for Gemini uploader to settle BEFORE injecting text & clicking Send!
+    // Otherwise Send is already enabled by the PDF alone and clicking early submits ONLY the PDF with empty text!
+    if (!st.attachDone) {
+      const attachElapsed = now - st.attachStartedAt;
+      const busy = isAttachmentUploadBusy();
+      const chipReady = hasAttachmentChip();
+      const readyToInjectText =
+        (!busy && chipReady && attachElapsed >= 1200) ||
+        (!busy && attachElapsed >= 2200) ||
+        attachElapsed >= 5500;
+      if (!readyToInjectText) {
+        return {
+          phase: 'attaching',
+          statusText: 'Mengunggah file konteks PDF ke Gemini Web...'
+        };
+      }
+      st.attachDone = true;
+      st.beforeCount = getModelResponseNodes().length;
+      const freshEditor = getEditor();
+      if (freshEditor && st.prompt.trim().length > 0) {
+        setEditorTextSafely(freshEditor, st.prompt);
+      }
+      st.textInjectedAt = now;
+      st.textSettledBeforeClick = false;
+      return {
+        phase: 'sending',
+        attempt: 0,
+        statusText: 'Menuliskan pertanyaan kuis ke kolom Gemini Web...'
+      };
+    }
+
     const responses = getModelResponseNodes();
     const hasStop = Boolean(getStopButton());
     const editor = getEditor();
     const editorLen = getEditorCleanLength(editor);
+    const hasExpectedPrompt = verifyEditorHasPrompt(editor, st.prompt);
     const hasNewResponse = responses.length > st.beforeCount;
 
-    // 1. Confirm whether Gemini actually accepted the message (stops draft-sticking bugs!)
+    // 1. Confirm whether Gemini actually accepted BOTH prompt text + PDF together
     if (!st.sentConfirmed) {
       const editorCleared = Boolean(editor) && (editorLen === 0 || editor.classList?.contains('ql-blank'));
-      if (hasNewResponse || hasStop || (st.clickAttempts > 0 && editorCleared)) {
+      if (hasNewResponse || hasStop || (st.clickAttempts > 0 && st.textSettledBeforeClick && editorCleared)) {
         st.sentConfirmed = true;
       } else {
-        // Still sitting in draft box — re-inject if cleared prematurely or keep nudging + retrying send click
-        if (editor) {
-          if (editorLen === 0 && st.clickAttempts === 0 && st.prompt.trim().length > 0) {
-            setEditorTextSafely(editor, st.prompt);
-          } else {
-            nudgeEditorForAngular(editor);
-          }
+        // CRITICAL GUARD: NEVER allow clicking Send while the prompt text is missing/incomplete in the live editor!
+        if (editor && st.prompt.trim().length > 0 && !hasExpectedPrompt) {
+          setEditorTextSafely(editor, st.prompt);
+          st.textInjectedAt = now;
+          st.textSettledBeforeClick = false;
+          return {
+            phase: 'sending',
+            attempt: st.clickAttempts,
+            statusText: 'Memastikan teks pertanyaan & file konteks siap...'
+          };
         }
-        // Cooldown 700ms between click attempts so we never double-submit while Angular transitions
-        if (now - st.lastClickAt >= 700) {
+
+        if (editor) {
+          nudgeEditorForAngular(editor);
+          if (st.textInjectedAt === 0) st.textInjectedAt = now;
+        }
+
+        // Wait for Angular/Quill Zone microtasks to sync the DOM text before the first Send click
+        const requiredSettleMs = st.hasAttachments ? 850 : 450;
+        if (now - st.textInjectedAt < requiredSettleMs) {
+          return {
+            phase: 'sending',
+            attempt: st.clickAttempts,
+            statusText: 'Menyinkronkan pertanyaan dengan Gemini Web...'
+          };
+        }
+
+        st.textSettledBeforeClick = true;
+
+        // Cooldown 750ms between click attempts so we never double-submit while Angular transitions
+        if (now - st.lastClickAt >= 750 && (!st.hasAttachments || !isAttachmentUploadBusy())) {
           const sendBtn = getSendButton();
-          if (sendBtn) {
+          if (sendBtn && hasExpectedPrompt) {
             st.clickAttempts += 1;
             st.lastClickAt = now;
             clickButtonReliably(sendBtn);
@@ -727,10 +904,9 @@
               attempt: st.clickAttempts,
               statusText: st.clickAttempts > 1
                 ? `Memastikan prompt terkirim ke Gemini Web (percobaan ${st.clickAttempts})...`
-                : 'Mengirim prompt ke Gemini Web...'
+                : 'Mengirim pertanyaan & konteks ke Gemini Web...'
             };
-          } else if (editor && now - st.startedAt > 2500) {
-            // Try Ctrl+Enter / Meta+Enter as secondary trigger ONLY after waiting for Send button
+          } else if (editor && hasExpectedPrompt && now - st.textInjectedAt > 3000) {
             st.clickAttempts += 1;
             st.lastClickAt = now;
             editor.dispatchEvent(
@@ -842,18 +1018,31 @@
       }
 
       if (Array.isArray(attachments) && attachments.length > 0) {
-        await tryAttachFiles(attachments, editor);
+        await tryAttachFiles(attachments, editor, false);
+        editor = getEditor();
       }
 
       const beforeCount = getModelResponseNodes().length;
-      if (prompt) {
+      if (prompt && editor) {
         setEditorTextSafely(editor, prompt);
+        await sleep(750);
+        editor = getEditor();
+        if (editor && !verifyEditorHasPrompt(editor, prompt)) {
+          setEditorTextSafely(editor, prompt);
+          await sleep(650);
+        }
       }
 
       if (autoSend) {
         for (let i = 0; i < 20; i += 1) {
-          if (getModelResponseNodes().length > beforeCount || getStopButton() || getEditorCleanLength(editor) === 0) {
+          editor = getEditor();
+          if (getModelResponseNodes().length > beforeCount || getStopButton() || (i > 0 && getEditorCleanLength(editor) === 0)) {
             return { ok: true };
+          }
+          if (prompt && editor && !verifyEditorHasPrompt(editor, prompt) && i === 0) {
+            setEditorTextSafely(editor, prompt);
+            await sleep(500);
+            continue;
           }
           nudgeEditorForAngular(editor);
           const sendBtn = getSendButton();
