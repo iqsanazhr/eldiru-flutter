@@ -1,0 +1,75 @@
+name: Build EldiruKu iOS (.ipa)
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    name: Build Unsigned iOS IPA
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: 'stable'
+          cache: true
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Prepare iOS Podfile (iOS 13.0+)
+        run: |
+          flutter precache --ios
+          if [ ! -f ios/Podfile ]; then
+            flutter build ios --config-only --no-codesign || true
+          fi
+          if [ -f ios/Podfile ]; then
+            sed -i '' "s/^# *platform :ios.*/platform :ios, '13.0'/" ios/Podfile
+            sed -i '' "s/^platform :ios.*/platform :ios, '13.0'/" ios/Podfile
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path('ios/Podfile')
+          txt = p.read_text()
+          if "IPHONEOS_DEPLOYMENT_TARGET" not in txt:
+              patch = """
+            target.build_configurations.each do |config|
+              config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '13.0'
+            end
+          """
+              txt = txt.replace(
+                  "flutter_additional_ios_build_settings(target)",
+                  "flutter_additional_ios_build_settings(target)" + patch
+              )
+              p.write_text(txt)
+          PY
+          fi
+
+      - name: Build iOS Release (No Codesign)
+        run: flutter build ios --release --no-codesign
+
+      - name: Package EldiruKu-AI-ios-unsigned.ipa
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R build/ios/iphoneos/Runner.app build/ipa/Payload/
+          chmod -R a+rX build/ipa/Payload
+          cd build/ipa
+          zip -r -y EldiruKu-AI-ios-unsigned.ipa Payload
+          ls -lh EldiruKu-AI-ios-unsigned.ipa
+
+      - name: Upload EldiruKu-AI-ios-unsigned.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EldiruKu-AI-iOS-IPA
+          path: build/ipa/EldiruKu-AI-ios-unsigned.ipa
+          retention-days: 30
