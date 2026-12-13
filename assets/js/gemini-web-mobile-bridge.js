@@ -13,6 +13,101 @@
 
   let abortRequested = false;
 
+  // Keep Page Visibility & rAF schedulers active even when the native WebView sits behind another Flutter layer
+  (function installAlwaysVisibleAndRafShim() {
+    try {
+      const defineFalse = (prop) => {
+        try {
+          Object.defineProperty(document, prop, { get: () => false, configurable: true });
+        } catch (_) {}
+      };
+      const defineVisible = (prop) => {
+        try {
+          Object.defineProperty(document, prop, { get: () => 'visible', configurable: true });
+        } catch (_) {}
+      };
+      defineFalse('hidden');
+      defineFalse('webkitHidden');
+      defineVisible('visibilityState');
+      defineVisible('webkitVisibilityState');
+      try {
+        Object.defineProperty(document, 'hasFocus', { value: () => true, configurable: true });
+      } catch (_) {}
+
+      if (!window.__eldiruPendingRafQueue) {
+        const nativeRaf =
+          typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame.bind(window) : null;
+        const nativeCancel =
+          typeof window.cancelAnimationFrame === 'function' ? window.cancelAnimationFrame.bind(window) : null;
+        const pending = new Map();
+        let nextRafId = 1000;
+
+        window.__eldiruFlushFrames = function () {
+          const entries = Array.from(pending.entries());
+          if (entries.length === 0) return 0;
+          const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+          let ran = 0;
+          for (const [id, entry] of entries) {
+            if (!pending.has(id)) continue;
+            pending.delete(id);
+            if (entry.timerId) clearTimeout(entry.timerId);
+            if (entry.nativeId && nativeCancel) {
+              try {
+                nativeCancel(entry.nativeId);
+              } catch (_) {}
+            }
+            ran += 1;
+            try {
+              entry.cb(now);
+            } catch (_) {}
+          }
+          return ran;
+        };
+
+        window.__eldiruPendingRafQueue = pending;
+        window.requestAnimationFrame = function (cb) {
+          const id = ++nextRafId;
+          const entry = { cb, timerId: null, nativeId: null };
+          const fire = () => {
+            if (!pending.has(id)) return;
+            pending.delete(id);
+            if (entry.timerId) clearTimeout(entry.timerId);
+            if (entry.nativeId && nativeCancel) {
+              try {
+                nativeCancel(entry.nativeId);
+              } catch (_) {}
+            }
+            const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+            try {
+              cb(now);
+            } catch (_) {}
+          };
+          pending.set(id, entry);
+          if (nativeRaf) {
+            try {
+              entry.nativeId = nativeRaf(fire);
+            } catch (_) {}
+          }
+          // Fallback timer ensures Angular/Quill/Wiz never freezes when WebKit/Chromium suspends occluded rAF!
+          entry.timerId = setTimeout(fire, 24);
+          return id;
+        };
+
+        window.cancelAnimationFrame = function (id) {
+          const entry = pending.get(id);
+          if (!entry) return;
+          pending.delete(id);
+          if (entry.timerId) clearTimeout(entry.timerId);
+          if (entry.nativeId && nativeCancel) {
+            try {
+              nativeCancel(entry.nativeId);
+            } catch (_) {}
+          }
+        };
+      }
+    } catch (_) {}
+  })();
+
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -66,6 +161,8 @@
       'button[aria-label*="Kirim" i]',
       'button[aria-label*="Send" i]',
       'button[aria-label*="Submit" i]',
+      '[role="button"][aria-label*="Kirim" i]',
+      '[role="button"][aria-label*="Send" i]',
       'button.send-button',
       'button[data-test-id="send-button"]',
       'button[data-testid*="send" i]',
@@ -76,12 +173,175 @@
       const btns = document.querySelectorAll(sel);
       for (const b of btns) {
         const label = String(b.getAttribute?.('aria-label') || '').toLowerCase();
-        if (/stop|berhenti|hentikan|mic|mikrofon|voice|suara|cancel|batal/.test(label)) continue;
+        if (/stop|berhenti|hentikan|mic|mikrofon|voice|suara|live|cancel|batal|tools|upload|attach|lampir|tambah/.test(label)) {
+          continue;
+        }
         const ariaDisabled = b.getAttribute('aria-disabled') === 'true';
         if (isVisible(b) && !b.disabled && !ariaDisabled) return b;
       }
     }
+    // Fallback: inspect visible buttons near the composer carrying a 'send' or 'arrow_upward' icon
+    const composerRoot =
+      document.querySelector('input-container, .input-area, .input-box, rich-textarea')?.closest?.('form, div[class*="input" i]') ||
+      document;
+    const allBtns = composerRoot.querySelectorAll('button, [role="button"]');
+    for (const b of allBtns) {
+      const ariaDisabled = b.getAttribute('aria-disabled') === 'true';
+      if (!isVisible(b) || b.disabled || ariaDisabled) continue;
+      const label = String(b.getAttribute?.('aria-label') || b.getAttribute?.('mattooltip') || '').toLowerCase();
+      if (/stop|berhenti|hentikan|mic|mikrofon|voice|suara|live|cancel|batal|add|tambah|upload|camera|galeri/.test(label)) {
+        continue;
+      }
+      const iconEl = b.querySelector('mat-icon, svg');
+      const iconName = String(
+        iconEl?.getAttribute?.('fonticon') ||
+          iconEl?.getAttribute?.('data-mat-icon-name') ||
+          iconEl?.textContent ||
+          ''
+      )
+        .trim()
+        .toLowerCase();
+      if (iconName === 'send' || iconName === 'arrow_upward' || iconName.includes('send')) {
+        return b;
+      }
+    }
     return null;
+  }
+
+  function clickButtonReliably(btn) {
+    if (!btn) return false;
+    try {
+      btn.focus?.();
+    } catch (_) {}
+    for (const evtName of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+      try {
+        btn.dispatchEvent(new PointerEvent(evtName, { bubbles: true, cancelable: true, view: window }));
+      } catch (_) {
+        try {
+          btn.dispatchEvent(new MouseEvent(evtName, { bubbles: true, cancelable: true, view: window }));
+        } catch (__) {}
+      }
+    }
+    try {
+      btn.click();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function setEditorTextSafely(editor, text) {
+    if (!editor) return false;
+    const targetText = String(text || '');
+    try {
+      editor.click?.();
+    } catch (_) {}
+    try {
+      editor.focus?.();
+    } catch (_) {}
+
+    if (editor.tagName === 'TEXTAREA') {
+      const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+      if (nativeSetter) {
+        nativeSetter.call(editor, targetText);
+      } else {
+        editor.value = targetText;
+      }
+      try {
+        editor.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: targetText }));
+      } catch (_) {}
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+      editor.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+
+    let execWorked = false;
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      document.execCommand('selectAll', false, null);
+      execWorked = document.execCommand('insertText', false, targetText);
+    } catch (_) {
+      execWorked = false;
+    }
+
+    const cleanAfterExec = (editor.textContent || '').replace(/\u00A0/g, ' ').trim();
+    const expectedMin = Math.min(targetText.trim().length, 4);
+    if (!execWorked || cleanAfterExec.length < expectedMin) {
+      while (editor.firstChild) editor.removeChild(editor.firstChild);
+      const lines = targetText.split('\n');
+      for (const line of lines) {
+        const p = document.createElement('p');
+        if (line) {
+          p.textContent = line;
+        } else {
+          p.appendChild(document.createElement('br'));
+        }
+        editor.appendChild(p);
+      }
+      editor.classList?.remove('ql-blank');
+    }
+
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      range.collapse(false);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    } catch (_) {}
+
+    const richHost = editor.closest?.('rich-textarea');
+    try {
+      editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+    } catch (_) {}
+    try {
+      editor.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: targetText }));
+    } catch (_) {}
+    try {
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: targetText }));
+    } catch (_) {
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    editor.dispatchEvent(new Event('change', { bubbles: true }));
+    try {
+      editor.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: targetText }));
+    } catch (_) {}
+    editor.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
+    if (richHost) {
+      richHost.dispatchEvent(new Event('input', { bubbles: true }));
+      richHost.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    try {
+      window.__eldiruFlushFrames?.();
+    } catch (_) {}
+    return true;
+  }
+
+  function nudgeEditorForAngular(editor) {
+    if (!editor) return;
+    try {
+      editor.classList?.remove('ql-blank');
+      editor.focus?.();
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: '' }));
+    } catch (_) {}
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    editor.dispatchEvent(new Event('change', { bubbles: true }));
+    editor.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
+    editor.closest?.('rich-textarea')?.dispatchEvent(new Event('input', { bubbles: true }));
+    try {
+      window.__eldiruFlushFrames?.();
+    } catch (_) {}
+  }
+
+  function getEditorCleanLength(editor) {
+    if (!editor) return 0;
+    const raw = editor.tagName === 'TEXTAREA' ? editor.value : editor.textContent;
+    return String(raw || '').replace(/[\u00A0\u200B\s]/g, '').length;
   }
 
   function getStopButton() {
@@ -363,114 +623,201 @@
     return { loggedIn: false, reason: 'unverified', url };
   };
 
+  // ==================== DART-ORCHESTRATED ATOMIC SOLVE MACHINE (IMMUNE TO WEBVIEW SLEEP) ====================
+  let activeSolveState = null;
+
+  window.__eldiruGeminiInitSolve = async function (payload) {
+    abortRequested = false;
+    try {
+      window.__eldiruFlushFrames?.();
+    } catch (_) {}
+
+    const { solveId, prompt = '', attachments = [] } = payload || {};
+    const auth = typeof window.__eldiruGeminiAuthStatus === 'function' ? window.__eldiruGeminiAuthStatus() : { loggedIn: true };
+    if (!auth.loggedIn && (auth.reason === 'auth_page' || auth.reason === 'signin_button_detected')) {
+      return {
+        ok: false,
+        needsLogin: true,
+        error: 'Akun Google di Gemini Web belum login. Silakan login terlebih dahulu.'
+      };
+    }
+
+    const editor = getEditor();
+    if (!editor) {
+      return { ok: true, editorReady: false };
+    }
+
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      await tryAttachFiles(attachments, editor);
+    }
+
+    const beforeCount = getModelResponseNodes().length;
+    setEditorTextSafely(editor, prompt);
+
+    activeSolveState = {
+      solveId,
+      prompt: String(prompt || ''),
+      beforeCount,
+      startedAt: Date.now(),
+      clickAttempts: 0,
+      lastClickAt: 0,
+      sentConfirmed: false,
+      lastLen: 0,
+      lastChangeAt: Date.now()
+    };
+
+    const sendBtn = getSendButton();
+    if (sendBtn) {
+      activeSolveState.clickAttempts = 1;
+      activeSolveState.lastClickAt = Date.now();
+      clickButtonReliably(sendBtn);
+    }
+
+    return {
+      ok: true,
+      editorReady: true,
+      clickedImmediately: Boolean(sendBtn),
+      editorLen: getEditorCleanLength(editor)
+    };
+  };
+
+  window.__eldiruGeminiStep = function (solveId) {
+    if (abortRequested) {
+      return { phase: 'error', error: 'Proses Gemini Web dibatalkan.' };
+    }
+    try {
+      window.__eldiruFlushFrames?.();
+    } catch (_) {}
+
+    const st = activeSolveState;
+    if (!st || st.solveId !== solveId) {
+      return { phase: 'error', error: 'Sesi solve Gemini Web tidak ditemukan.' };
+    }
+
+    const now = Date.now();
+    const responses = getModelResponseNodes();
+    const hasStop = Boolean(getStopButton());
+    const editor = getEditor();
+    const editorLen = getEditorCleanLength(editor);
+    const hasNewResponse = responses.length > st.beforeCount;
+
+    // 1. Confirm whether Gemini actually accepted the message (stops draft-sticking bugs!)
+    if (!st.sentConfirmed) {
+      const editorCleared = Boolean(editor) && (editorLen === 0 || editor.classList?.contains('ql-blank'));
+      if (hasNewResponse || hasStop || (st.clickAttempts > 0 && editorCleared)) {
+        st.sentConfirmed = true;
+      } else {
+        // Still sitting in draft box — re-inject if cleared prematurely or keep nudging + retrying send click
+        if (editor) {
+          if (editorLen === 0 && st.clickAttempts === 0 && st.prompt.trim().length > 0) {
+            setEditorTextSafely(editor, st.prompt);
+          } else {
+            nudgeEditorForAngular(editor);
+          }
+        }
+        // Cooldown 700ms between click attempts so we never double-submit while Angular transitions
+        if (now - st.lastClickAt >= 700) {
+          const sendBtn = getSendButton();
+          if (sendBtn) {
+            st.clickAttempts += 1;
+            st.lastClickAt = now;
+            clickButtonReliably(sendBtn);
+            return {
+              phase: 'sending',
+              attempt: st.clickAttempts,
+              statusText: st.clickAttempts > 1
+                ? `Memastikan prompt terkirim ke Gemini Web (percobaan ${st.clickAttempts})...`
+                : 'Mengirim prompt ke Gemini Web...'
+            };
+          } else if (editor && now - st.startedAt > 2500) {
+            // Try Ctrl+Enter / Meta+Enter as secondary trigger ONLY after waiting for Send button
+            st.clickAttempts += 1;
+            st.lastClickAt = now;
+            editor.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, ctrlKey: true, bubbles: true })
+            );
+            editor.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, metaKey: true, bubbles: true })
+            );
+          }
+        }
+        return {
+          phase: 'sending',
+          attempt: st.clickAttempts,
+          statusText: editor ? 'Menyiapkan tombol kirim Gemini Web...' : 'Menunggu antarmuka Gemini Web siap...'
+        };
+      }
+    }
+
+    // 2. Sent is confirmed! Wait for new model-response or streaming completion
+    if (!hasNewResponse) {
+      return {
+        phase: 'waiting_response',
+        statusText: 'Gemini Web sedang memproses permintaan...'
+      };
+    }
+
+    const targetEl = responses[responses.length - 1];
+    const text = cleanModelResponseText(targetEl);
+    if (text.length !== st.lastLen) {
+      st.lastLen = text.length;
+      st.lastChangeAt = now;
+    }
+
+    const hasActions = Boolean(
+      targetEl.querySelector('.response-actions, message-actions, button[aria-label*="Copy" i], button[aria-label*="Salin" i]')
+    );
+    const looksJson = /"answers"\s*:\s*\{[\s\S]*\}\s*\}\s*`{0,3}\s*$/.test(text.trim());
+    if (!hasStop && st.lastLen > 0) {
+      if ((hasActions && now - st.lastChangeAt > 950) || (looksJson && now - st.lastChangeAt > 1400) || now - st.lastChangeAt > 2600) {
+        return { phase: 'done', text };
+      }
+    }
+
+    return {
+      phase: 'streaming',
+      charCount: st.lastLen,
+      statusText: hasStop
+        ? `Gemini Web menulis jawaban (${st.lastLen} kar)...`
+        : st.lastLen > 0
+          ? `Memfinalisasi jawaban (${st.lastLen} kar)...`
+          : 'Menunggu Gemini Web mulai menulis...'
+    };
+  };
+
   window.__eldiruGeminiSolve = async function (payload) {
     abortRequested = false;
     const { solveId, prompt, attachments = [], timeoutMs = 200000 } = payload || {};
 
     try {
       emitFlutter('onGeminiProgress', { solveId, statusText: 'Mencari kotak input Gemini Web...' });
-      let editor = null;
+      let initRes = null;
       const edStart = Date.now();
       while (Date.now() - edStart < 15000) {
         if (abortRequested) throw new Error('Proses Gemini Web dibatalkan.');
-        editor = getEditor();
-        if (editor) break;
+        initRes = await window.__eldiruGeminiInitSolve({ solveId, prompt, attachments });
+        if (initRes.needsLogin) throw new Error(initRes.error || 'Akun Google belum login.');
+        if (initRes.editorReady) break;
         await sleep(250);
       }
-      if (!editor) {
+      if (!initRes || !initRes.editorReady) {
         throw new Error('Kotak input Gemini Web tidak ditemukan. Pastikan sudah login Google di tab Gemini.');
       }
 
-      if (attachments.length > 0) {
-        emitFlutter('onGeminiProgress', {
-          solveId,
-          statusText: `Melampirkan ${attachments.length} file materi ke Gemini Web...`
-        });
-        await tryAttachFiles(attachments, editor);
-      }
-
-      const beforeCount = document.querySelectorAll('model-response').length;
-      emitFlutter('onGeminiProgress', { solveId, statusText: 'Mengirim prompt soal ke Gemini Web...' });
-
-      editor.focus();
-      if (editor.tagName === 'TEXTAREA') {
-        editor.value = prompt;
-      } else {
-        editor.textContent = '';
-        const p = document.createElement('p');
-        p.textContent = prompt;
-        editor.appendChild(p);
-      }
-      editor.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: prompt }));
-      editor.dispatchEvent(new Event('input', { bubbles: true }));
-      editor.dispatchEvent(new Event('change', { bubbles: true }));
-
-      await sleep(550);
-      let sendBtn = null;
-      for (let i = 0; i < 16; i += 1) {
-        sendBtn = getSendButton();
-        if (sendBtn) break;
-        await sleep(250);
-      }
-      if (sendBtn) {
-        sendBtn.click();
-      } else {
-        editor.dispatchEvent(
-          new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })
-        );
-      }
-
       const totalStart = Date.now();
-      let targetEl = null;
       while (Date.now() - totalStart < timeoutMs) {
-        if (abortRequested) throw new Error('Proses Gemini Web dibatalkan.');
-        const all = Array.from(document.querySelectorAll('model-response'));
-        if (all.length > beforeCount) {
-          targetEl = all[all.length - 1];
-          break;
+        const step = window.__eldiruGeminiStep(solveId);
+        if (step.phase === 'error') throw new Error(step.error || 'Gagal menjalankan Gemini Web.');
+        if (step.phase === 'done') {
+          emitFlutter('onGeminiDone', { solveId, text: step.text });
+          return;
         }
-        await sleep(260);
-      }
-      if (!targetEl) {
-        throw new Error('Respons baru Gemini Web tidak muncul. Pastikan akun Google sudah login.');
-      }
-
-      let lastLen = 0;
-      let lastChange = Date.now();
-      let lastEmit = 0;
-      while (Date.now() - totalStart < timeoutMs) {
-        if (abortRequested) throw new Error('Proses Gemini Web dibatalkan.');
-        const text = cleanModelResponseText(targetEl);
-        const hasStop = Boolean(getStopButton());
-        if (text.length !== lastLen) {
-          lastLen = text.length;
-          lastChange = Date.now();
-        }
-        const now = Date.now();
-        if (now - lastEmit > 900) {
-          lastEmit = now;
-          emitFlutter('onGeminiProgress', {
-            solveId,
-            statusText: hasStop
-              ? `Gemini Web menulis jawaban (${lastLen} kar)...`
-              : `Memfinalisasi jawaban (${lastLen} kar)...`
-          });
-        }
-        const hasActions = Boolean(
-          targetEl.querySelector('.response-actions, message-actions, button[aria-label*="Copy" i], button[aria-label*="Salin" i]')
-        );
-        const looksJson = /"answers"\s*:\s*\{[\s\S]*\}\s*\}\s*`{0,3}\s*$/.test(text.trim());
-        if (!hasStop && lastLen > 0) {
-          if ((hasActions && now - lastChange > 1100) || (looksJson && now - lastChange > 1600) || now - lastChange > 3000) {
-            break;
-          }
+        if (step.statusText) {
+          emitFlutter('onGeminiProgress', { solveId, statusText: step.statusText });
         }
         await sleep(250);
       }
-
-      const finalText = cleanModelResponseText(targetEl);
-      if (!finalText) throw new Error('Gemini Web selesai tetapi jawaban kosong.');
-      emitFlutter('onGeminiDone', { solveId, text: finalText });
+      throw new Error('Timeout menunggu jawaban Gemini Web.');
     } catch (err) {
       emitFlutter('onGeminiError', { solveId, error: err?.message || 'Gagal menjalankan Gemini Web.' });
     }
@@ -498,43 +845,22 @@
         await tryAttachFiles(attachments, editor);
       }
 
+      const beforeCount = getModelResponseNodes().length;
       if (prompt) {
-        editor.focus();
-        if (editor.tagName === 'TEXTAREA') {
-          const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
-          if (nativeSetter) {
-            nativeSetter.call(editor, prompt);
-          } else {
-            editor.value = prompt;
-          }
-        } else {
-          editor.textContent = '';
-          const lines = String(prompt).split('\n');
-          for (const line of lines) {
-            const p = document.createElement('p');
-            p.textContent = line || '\u00A0';
-            editor.appendChild(p);
-          }
-        }
-        editor.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: prompt }));
-        editor.dispatchEvent(new Event('input', { bubbles: true }));
-        editor.dispatchEvent(new Event('change', { bubbles: true }));
+        setEditorTextSafely(editor, prompt);
       }
 
       if (autoSend) {
-        await sleep(450);
-        let sendBtn = null;
-        for (let i = 0; i < 14; i += 1) {
-          sendBtn = getSendButton();
-          if (sendBtn) break;
-          await sleep(220);
-        }
-        if (sendBtn) {
-          sendBtn.click();
-        } else {
-          editor.dispatchEvent(
-            new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })
-          );
+        for (let i = 0; i < 20; i += 1) {
+          if (getModelResponseNodes().length > beforeCount || getStopButton() || getEditorCleanLength(editor) === 0) {
+            return { ok: true };
+          }
+          nudgeEditorForAngular(editor);
+          const sendBtn = getSendButton();
+          if (sendBtn) {
+            clickButtonReliably(sendBtn);
+          }
+          await sleep(300);
         }
       }
       return { ok: true };

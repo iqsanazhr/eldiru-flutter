@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -40,9 +41,69 @@ class _HomeShellState extends State<HomeShell> {
   static const String _androidChromeUa =
       'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
   static const String _iosSafariAppName = 'Version/18.0 Mobile/15E148 Safari/604.1';
+  static const String _aiKeepAliveUserScript = r'''
+(function() {
+  if (!/gemini\.google\.com|antigravity\.google\.com/i.test(location.hostname || '')) return;
+  try {
+    Object.defineProperty(document, 'hidden', { get: function() { return false; }, configurable: true });
+    Object.defineProperty(document, 'webkitHidden', { get: function() { return false; }, configurable: true });
+    Object.defineProperty(document, 'visibilityState', { get: function() { return 'visible'; }, configurable: true });
+    Object.defineProperty(document, 'webkitVisibilityState', { get: function() { return 'visible'; }, configurable: true });
+    Object.defineProperty(document, 'hasFocus', { value: function() { return true; }, configurable: true });
+    if (!window.__eldiruPendingRafQueue) {
+      var nativeRaf = typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame.bind(window) : null;
+      var nativeCancel = typeof window.cancelAnimationFrame === 'function' ? window.cancelAnimationFrame.bind(window) : null;
+      var pending = new Map();
+      var nextRafId = 1000;
+      window.__eldiruFlushFrames = function() {
+        var entries = Array.from(pending.entries());
+        if (entries.length === 0) return 0;
+        var now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+        var ran = 0;
+        for (var i = 0; i < entries.length; i += 1) {
+          var id = entries[i][0];
+          var entry = entries[i][1];
+          if (!pending.has(id)) continue;
+          pending.delete(id);
+          if (entry.timerId) clearTimeout(entry.timerId);
+          if (entry.nativeId && nativeCancel) { try { nativeCancel(entry.nativeId); } catch (_) {} }
+          ran += 1;
+          try { entry.cb(now); } catch (_) {}
+        }
+        return ran;
+      };
+      window.__eldiruPendingRafQueue = pending;
+      window.requestAnimationFrame = function(cb) {
+        var id = ++nextRafId;
+        var entry = { cb: cb, timerId: null, nativeId: null };
+        var fire = function() {
+          if (!pending.has(id)) return;
+          pending.delete(id);
+          if (entry.timerId) clearTimeout(entry.timerId);
+          if (entry.nativeId && nativeCancel) { try { nativeCancel(entry.nativeId); } catch (_) {} }
+          var now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+          try { cb(now); } catch (_) {}
+        };
+        pending.set(id, entry);
+        if (nativeRaf) { try { entry.nativeId = nativeRaf(fire); } catch (_) {} }
+        entry.timerId = setTimeout(fire, 24);
+        return id;
+      };
+      window.cancelAnimationFrame = function(id) {
+        var entry = pending.get(id);
+        if (!entry) return;
+        pending.delete(id);
+        if (entry.timerId) clearTimeout(entry.timerId);
+        if (entry.nativeId && nativeCancel) { try { nativeCancel(entry.nativeId); } catch (_) {} }
+      };
+    }
+  } catch (_) {}
+})();
+''';
 
-  InAppWebViewSettings _buildPlatformWebViewSettings() {
+  InAppWebViewSettings _buildPlatformWebViewSettings({bool keepAliveInBackground = false}) {
     final isIos = !kIsWeb && Platform.isIOS;
+    final isAndroid = !kIsWeb && Platform.isAndroid;
     return InAppWebViewSettings(
       userAgent: isIos ? '' : _androidChromeUa,
       applicationNameForUserAgent: isIos ? _iosSafariAppName : '',
@@ -57,6 +118,13 @@ class _HomeShellState extends State<HomeShell> {
       clearCache: false,
       clearSessionCache: false,
       allowsInlineMediaPlayback: true,
+      offscreenPreRaster: isAndroid && keepAliveInBackground,
+      rendererPriorityPolicy: (isAndroid && keepAliveInBackground)
+          ? RendererPriorityPolicy(
+              rendererRequestedPriority: RendererPriority.RENDERER_PRIORITY_IMPORTANT,
+              waivedWhenNotVisible: false,
+            )
+          : null,
     );
   }
   static const String _agyRemoteUrl = 'https://antigravity.google.com/remote';
@@ -126,6 +194,7 @@ class _HomeShellState extends State<HomeShell> {
   Timer? _elapsedTicker;
   Completer<String>? _pendingGeminiWebCompleter;
   String _activeGeminiSolveId = '';
+  bool _geminiSolveAborted = false;
 
   // Form controllers
   final _geminiApiKeyCtrl = TextEditingController();
@@ -241,21 +310,25 @@ class _HomeShellState extends State<HomeShell> {
     } catch (_) {}
   }
 
-  Future<void> _checkGeminiWebAuthStatus({bool autoRedirectIfNotLoggedIn = true}) async {
-    if (!widget.enableWebViews || kIsWeb || _aiConfig.provider == AiProviderType.geminiApi) return;
+  Future<String> _checkGeminiWebAuthStatus({bool autoRedirectIfNotLoggedIn = true}) async {
+    if (!widget.enableWebViews || kIsWeb || _aiConfig.provider == AiProviderType.geminiApi) return 'skipped';
     final ctrl = _geminiWebCtrl;
-    if (ctrl == null) return;
+    if (ctrl == null) return 'skipped';
     try {
+      if (_geminiMobileBridgeJs.isEmpty) {
+        _geminiMobileBridgeJs = await rootBundle.loadString('assets/js/gemini-web-mobile-bridge.js');
+      }
       if (_geminiMobileBridgeJs.isNotEmpty) {
         await ctrl.evaluateJavascript(source: _geminiMobileBridgeJs);
       }
       final raw = await ctrl.evaluateJavascript(
         source: 'JSON.stringify(window.__eldiruGeminiAuthStatus ? window.__eldiruGeminiAuthStatus() : null)',
       );
-      if (raw is! String || raw.isEmpty || raw == 'null') return;
+      if (raw is! String || raw.isEmpty || raw == 'null') return 'unverified';
       final data = jsonDecode(raw) as Map<String, dynamic>;
       final isLoggedIn = data['loggedIn'] == true;
-      if (!mounted) return;
+      final reason = (data['reason'] ?? 'unverified').toString();
+      if (!mounted) return reason;
 
       if (isLoggedIn) {
         final wasOverlayLogin = _showRawAiWebOverlay && _aiWebSurface == 0 && !_geminiWebLoggedIn;
@@ -276,7 +349,10 @@ class _HomeShellState extends State<HomeShell> {
           }
         });
       }
-    } catch (_) {}
+      return reason;
+    } catch (_) {
+      return 'error';
+    }
   }
 
   Future<void> _resetGeminiWebSession() async {
@@ -926,28 +1002,124 @@ class _HomeShellState extends State<HomeShell> {
     if (ctrl == null) {
       throw Exception('Sesi $_activeAiWebLabel belum siap. Ketuk menu ⋮ → Login Web Gemini untuk masuk akun Google.');
     }
+    if (_geminiMobileBridgeJs.isEmpty) {
+      _geminiMobileBridgeJs = await rootBundle.loadString('assets/js/gemini-web-mobile-bridge.js');
+    }
     await ctrl.evaluateJavascript(source: _geminiMobileBridgeJs);
+
     final solveId = 'gm_${DateTime.now().millisecondsSinceEpoch}';
     _activeGeminiSolveId = solveId;
+    _geminiSolveAborted = false;
     _pendingGeminiWebCompleter = Completer<String>();
 
     final filesToAttach = extraAttachments ?? _contextFiles;
-    final payloadJson = jsonEncode({
+    final payloadMap = {
       'solveId': solveId,
       'prompt': prompt,
       'attachments': filesToAttach
           .where((f) => f.base64Data.isNotEmpty)
           .map((f) => {'name': f.name, 'mimeType': f.mimeType, 'base64Data': f.base64Data})
           .toList(),
-      'timeoutMs': 200000,
-    });
-    _pushAiLog('Mengirim prompt ke $_activeAiWebLabel...');
-    await ctrl.evaluateJavascript(source: 'window.__eldiruGeminiSolve($payloadJson);');
-    return _pendingGeminiWebCompleter!.future.timeout(const Duration(seconds: 210));
+    };
+
+    void updateStatus(String txt) {
+      if (!mounted || txt.isEmpty) return;
+      setState(() {
+        _aiLive = _aiLive.copyWith(statusText: txt);
+        if (_chatRunning) _chatLiveStatus = txt;
+      });
+      _pushAiLog(txt);
+    }
+
+    updateStatus('Menyiapkan $_activeAiWebLabel...');
+
+    // Phase 1: Dart-driven editor readiness + atomic injection (never relies on throttled JS setTimeout!)
+    var editorReady = false;
+    final initDeadline = DateTime.now().add(const Duration(seconds: 16));
+    while (DateTime.now().isBefore(initDeadline)) {
+      if (_geminiSolveAborted || _chatAbortRequested) {
+        throw Exception('Proses $_activeAiWebLabel dibatalkan.');
+      }
+      final res = await ctrl.callAsyncJavaScript(
+        arguments: {'payload': payloadMap},
+        functionBody: 'return window.__eldiruGeminiInitSolve ? await window.__eldiruGeminiInitSolve(payload) : null;',
+      );
+      if (res?.value == null) {
+        await ctrl.evaluateJavascript(source: _geminiMobileBridgeJs);
+        await Future<void>.delayed(const Duration(milliseconds: 260));
+        continue;
+      }
+      final map = res?.value is Map ? Map<String, dynamic>.from(res!.value as Map) : <String, dynamic>{};
+      if (map['needsLogin'] == true) {
+        if (mounted) {
+          setState(() {
+            _isEldiruFullscreen = false;
+            _tabIndex = 1;
+            _geminiWebLoggedIn = false;
+            _userDismissedGeminiLogin = false;
+            _aiWebSurface = 0;
+            _showRawAiWebOverlay = true;
+          });
+        }
+        throw Exception((map['error'] ?? 'Akun Google di Gemini Web belum login.').toString());
+      }
+      if (map['editorReady'] == true) {
+        editorReady = true;
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 260));
+    }
+
+    if (!editorReady) {
+      throw Exception('Kotak input Gemini Web tidak ditemukan. Pastikan sudah login Google di tab Gemini.');
+    }
+
+    // Phase 2: Dart 280ms IPC heartbeat — wakes WebView every tick, confirms prompt actually left draft box, and reads reply!
+    final overallDeadline = DateTime.now().add(const Duration(seconds: 210));
+    var lastStatus = '';
+    while (DateTime.now().isBefore(overallDeadline)) {
+      if (_geminiSolveAborted || _chatAbortRequested) {
+        throw Exception('Proses $_activeAiWebLabel dibatalkan.');
+      }
+      if (_pendingGeminiWebCompleter != null && _pendingGeminiWebCompleter!.isCompleted) {
+        return _pendingGeminiWebCompleter!.future;
+      }
+
+      final rawStep = await ctrl.evaluateJavascript(
+        source: 'JSON.stringify(window.__eldiruGeminiStep ? window.__eldiruGeminiStep(${jsonEncode(solveId)}) : null)',
+      );
+      if (rawStep is String && rawStep.isNotEmpty && rawStep != 'null') {
+        final step = jsonDecode(rawStep) as Map<String, dynamic>;
+        final phase = (step['phase'] ?? '').toString();
+        final statusText = (step['statusText'] ?? '').toString();
+        if (statusText.isNotEmpty && statusText != lastStatus) {
+          lastStatus = statusText;
+          updateStatus(statusText);
+        }
+        if (phase == 'done') {
+          final text = (step['text'] ?? '').toString().trim();
+          if (text.isEmpty) {
+            throw Exception('Gemini Web selesai tetapi jawaban kosong.');
+          }
+          if (_pendingGeminiWebCompleter != null && !_pendingGeminiWebCompleter!.isCompleted) {
+            _pendingGeminiWebCompleter!.complete(text);
+          }
+          return text;
+        }
+        if (phase == 'error') {
+          throw Exception((step['error'] ?? 'Gagal menjalankan $_activeAiWebLabel.').toString());
+        }
+      }
+
+      await Future<void>.delayed(const Duration(milliseconds: 280));
+    }
+
+    throw Exception('Timeout menunggu jawaban $_activeAiWebLabel.');
   }
 
   void _abortAiRun() {
     _chatAbortRequested = true;
+    _geminiSolveAborted = true;
     _elapsedTicker?.cancel();
     if (_pendingGeminiWebCompleter != null && !_pendingGeminiWebCompleter!.isCompleted) {
       _geminiWebCtrl?.evaluateJavascript(source: 'window.__eldiruGeminiAbort && window.__eldiruGeminiAbort();');
@@ -1724,82 +1896,211 @@ class _HomeShellState extends State<HomeShell> {
       );
     }
 
-    if (_isEldiruFullscreen) {
-      return Scaffold(
-        backgroundColor: Colors.white,
-        body: SafeArea(
-          child: Stack(
-            children: [
-              _buildPortalWebViewTab(fullscreen: true),
-              Positioned(
-                top: 6,
-                right: 6,
-                child: Tooltip(
-                  message: 'Keluar Fullscreen',
-                  child: EmilPressableScale(
-                    pressedScale: 0.90,
-                    onTap: () => setState(() => _isEldiruFullscreen = false),
-                    child: Container(
-                      width: 30,
-                      height: 30,
-                      decoration: BoxDecoration(
-                        color: AppColors.inkDark.withOpacity(0.62),
-                        shape: BoxShape.circle,
-                        border: Border.all(color: Colors.white.withOpacity(0.28), width: 0.7),
+    final isGeminiFullscreenTab = _tabIndex == 1 && !_isEldiruFullscreen;
+    final showAiOverlay = _tabIndex == 1 && _showRawAiWebOverlay && !_isEldiruFullscreen;
+    final bottomInset = MediaQuery.of(context).padding.bottom;
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: (isGeminiFullscreenTab && !showAiOverlay) || _isEldiruFullscreen
+          ? SystemUiOverlayStyle.dark
+          : SystemUiOverlayStyle.light,
+      child: Scaffold(
+        backgroundColor: (isGeminiFullscreenTab || _isEldiruFullscreen) ? Colors.white : AppColors.bgCanvas,
+        extendBody: true,
+        body: Stack(
+          children: [
+            // SLOT 0 (PERMANENT, NEVER OFFSTAGE, NEVER REPARENTED, NEVER DESTROYED IN FULLSCREEN):
+            // Persistent Gemini Web & Antigravity Remote engine kept live across ALL tabs so prompts never freeze!
+            Positioned.fill(
+              child: SafeArea(
+                bottom: false,
+                child: Padding(
+                  padding: EdgeInsets.only(
+                    top: showAiOverlay ? 46 : 0,
+                    bottom: 84 + bottomInset,
+                  ),
+                  child: ExcludeSemantics(
+                    excluding: !showAiOverlay,
+                    child: IgnorePointer(
+                      ignoring: !showAiOverlay,
+                      child: IndexedStack(
+                        index: _aiWebSurface,
+                        children: [
+                          _buildAiWebSurfaceView(
+                            url: _aiConfig.geminiWebUrl,
+                            placeholderText:
+                                'Gemini Web Engine (gemini.google.com/app)\nLogin sekali akun Google di sini — lalu kembali ke Chat Gemini 1:1.',
+                            onCreated: (ctrl) => _geminiWebCtrl = ctrl,
+                            isGeminiSurface: true,
+                          ),
+                          _buildAiWebSurfaceView(
+                            url: _agyRemoteUrl,
+                            placeholderText:
+                                'Antigravity Remote Cloud (antigravity.google.com/remote)\nRemote Conversations langsung di Cloud Google dengan akun Google yang sama.',
+                            onCreated: (ctrl) => _agyRemoteWebCtrl = ctrl,
+                            isGeminiSurface: false,
+                          ),
+                        ],
                       ),
-                      child: const Icon(Icons.fullscreen_exit_rounded, size: 16, color: Colors.white),
                     ),
                   ),
                 ),
               ),
-            ],
-          ),
-        ),
-      );
-    }
+            ),
 
-    final isGeminiFullscreenTab = _tabIndex == 1;
-
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: isGeminiFullscreenTab ? SystemUiOverlayStyle.dark : SystemUiOverlayStyle.light,
-      child: Scaffold(
-        backgroundColor: isGeminiFullscreenTab ? Colors.white : AppColors.bgCanvas,
-        extendBody: true,
-        body: Stack(
-          children: [
-            // KasKu Atmospheric Royal Cobalt Top Fade (hidden on pure-white fullscreen Real Gemini Web)
-            if (!isGeminiFullscreenTab)
-              Container(
-                height: 255,
-                decoration: const BoxDecoration(gradient: AppColors.atmosphericHeader),
+            // SLOT 1 (Opaque foreground app chrome covering Slot 0 unless Raw Gemini Login / Antigravity Remote overlay is open)
+            if (!showAiOverlay)
+              Positioned.fill(
+                child: Container(
+                  color: (isGeminiFullscreenTab || _isEldiruFullscreen) ? Colors.white : AppColors.bgCanvas,
+                  child: Stack(
+                    children: [
+                      if (!_isEldiruFullscreen && !isGeminiFullscreenTab)
+                        Container(
+                          height: 255,
+                          decoration: const BoxDecoration(gradient: AppColors.atmosphericHeader),
+                        ),
+                      SafeArea(
+                        bottom: false,
+                        child: Column(
+                          children: [
+                            if (!_isEldiruFullscreen && !isGeminiFullscreenTab && _tabIndex != 0) _buildTopHeader(),
+                            if (!_isEldiruFullscreen && (_aiLive.running || _aiLive.error != null))
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(14, 0, 14, 2),
+                                child: LiveAiStatusCard(state: _aiLive, onAbort: _abortAiRun),
+                              ),
+                            Expanded(
+                              child: IndexedStack(
+                                index: _isEldiruFullscreen ? 2 : _tabIndex,
+                                children: [
+                                  _buildNativeDashboardTab(),
+                                  _buildRealGeminiWebTab(),
+                                  _buildPortalWebViewTab(fullscreen: _isEldiruFullscreen),
+                                  _buildAiSettingsTab(),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (_isEldiruFullscreen)
+                        Positioned(
+                          top: MediaQuery.of(context).padding.top + 6,
+                          right: 6,
+                          child: Tooltip(
+                            message: 'Keluar Fullscreen',
+                            child: EmilPressableScale(
+                              pressedScale: 0.90,
+                              onTap: () => setState(() => _isEldiruFullscreen = false),
+                              child: Container(
+                                width: 30,
+                                height: 30,
+                                decoration: BoxDecoration(
+                                  color: AppColors.inkDark.withOpacity(0.62),
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: Colors.white.withOpacity(0.28), width: 0.7),
+                                ),
+                                child: const Icon(Icons.fullscreen_exit_rounded, size: 16, color: Colors.white),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ),
-            SafeArea(
-              bottom: false,
-              child: Column(
-                children: [
-                  if (!isGeminiFullscreenTab && _tabIndex != 0) _buildTopHeader(),
-                  if (_aiLive.running || _aiLive.error != null)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 0, 14, 2),
-                      child: LiveAiStatusCard(state: _aiLive, onAbort: _abortAiRun),
-                    ),
-                  Expanded(
-                    child: IndexedStack(
-                      index: _tabIndex,
+
+            // SLOT 2 (Slim Icon-Only Top Bar when Raw Login Web Gemini / Antigravity Remote overlay is open)
+            if (showAiOverlay)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: Container(
+                  color: Colors.white,
+                  child: SafeArea(
+                    bottom: false,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        _buildNativeDashboardTab(),
-                        _buildRealGeminiWebTab(),
-                        _buildPortalWebViewTab(),
-                        _buildAiSettingsTab(),
+                        Container(
+                          height: 46,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            border: Border(bottom: BorderSide(color: AppColors.ink.withOpacity(0.08), width: 0.7)),
+                          ),
+                          child: Row(
+                            children: [
+                              IconButton(
+                                tooltip: 'Kembali ke Chat',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: () => setState(() {
+                                  _userDismissedGeminiLogin = true;
+                                  _showRawAiWebOverlay = false;
+                                }),
+                                icon: const Icon(Icons.arrow_back_rounded, size: 20, color: AppColors.blueTop),
+                              ),
+                              const Spacer(),
+                              IconButton(
+                                tooltip: _aiWebSurface == 0 ? 'Buka AGY Remote' : 'Buka Gemini Web',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: () => setState(() => _aiWebSurface = _aiWebSurface == 0 ? 1 : 0),
+                                icon: Icon(
+                                  _aiWebSurface == 0 ? Icons.cloud_outlined : Icons.auto_awesome_rounded,
+                                  size: 20,
+                                  color: AppColors.blueTop,
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Reset Cookie & Muat Ulang',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: _resetGeminiWebSession,
+                                icon: const Icon(Icons.refresh_rounded, size: 20, color: AppColors.inkMuted),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (_activeSkillToolBanner != null)
+                          Container(
+                            margin: const EdgeInsets.fromLTRB(14, 6, 14, 0),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: AppColors.inkDark.withOpacity(0.92),
+                              borderRadius: BorderRadius.circular(999),
+                              boxShadow: AppColors.copilotCardShadow,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    _activeSkillToolBanner!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w700),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                       ],
                     ),
                   ),
-                ],
+                ),
               ),
-            ),
           ],
         ),
-        bottomNavigationBar: EldiruSplitNavBar(
+        bottomNavigationBar: _isEldiruFullscreen
+            ? null
+            : EldiruSplitNavBar(
           currentIndex: _tabIndex,
           isBusy: _aiLive.running,
           primaryIcon: (_tabIndex == 2 && _isQuizPage)
@@ -2059,193 +2360,71 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  /// Tab 1: 1:1 Native Google Gemini Mobile Chat UI powered invisibly in the background by
-  /// persistent Gemini Web (`gemini.google.com/app`) & Antigravity Remote (`antigravity.google.com/remote`)
-  /// + Automatic On-Device Eldiru Skill Tool-Calling (ZERO raw JSON ever exposed to the user!).
+  /// Tab 1 foreground: 1:1 Native Google Gemini Mobile Chat UI (powered invisibly by Slot 0's
+  /// permanent Gemini Web & Antigravity Remote WebViews so nothing ever freezes or gets Offstage!)
   Widget _buildRealGeminiWebTab() {
     final ongoingCount = _upcomingAssignments.where((t) => !t.isCompleted).length;
     final urgentCount = _upcomingAssignments.where((t) => !t.isCompleted && (t.isUrgentH3 || t.isOverdue)).length;
 
-    return Container(
-      color: Colors.white,
-      child: Stack(
-        children: [
-          // Background Live Persistent Engine (stays mounted so Chromium JS bridge runs silently)
-          Positioned.fill(
-            child: Padding(
-              padding: EdgeInsets.only(
-                top: _showRawAiWebOverlay ? 46 : 0,
-                bottom: 84 + MediaQuery.of(context).padding.bottom,
-              ),
-              child: IndexedStack(
-                index: _aiWebSurface,
-                children: [
-                  _buildAiWebSurfaceView(
-                    url: _aiConfig.geminiWebUrl,
-                    placeholderText:
-                        'Gemini Web Engine (gemini.google.com/app)\nLogin sekali akun Google di sini — lalu kembali ke Chat Gemini 1:1.',
-                    onCreated: (ctrl) => _geminiWebCtrl = ctrl,
-                    isGeminiSurface: true,
-                  ),
-                  _buildAiWebSurfaceView(
-                    url: _agyRemoteUrl,
-                    placeholderText:
-                        'Antigravity Remote Cloud (antigravity.google.com/remote)\nRemote Conversations langsung di Cloud Google dengan akun Google yang sama.',
-                    onCreated: (ctrl) => _agyRemoteWebCtrl = ctrl,
-                    isGeminiSurface: false,
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-          // Foreground 1:1 Google Gemini Mobile Chat UI (default view — hides raw JSON & WebView chrome!)
-          if (!_showRawAiWebOverlay)
-            Positioned.fill(
-              child: GeminiChatView(
-                studentName: _studentName,
-                coursesCount: _courses.length,
-                ongoingCount: ongoingCount,
-                urgentCount: urgentCount,
-                contextFiles: _contextFiles,
-                messages: _chatMessages,
-                chatHistory: _chatHistory,
-                activeSessionId: _activeChatId,
-                promptController: _chatPromptCtrl,
-                isRunning: _chatRunning,
-                liveStatusText: _chatLiveStatus,
-                liveToolSteps: _liveToolSteps,
-                activeProvider: _aiConfig.provider,
-                activeProviderLabel: _aiConfig.provider.label,
-                onSendPrompt: (text) => _runNativeGeminiChat(text),
-                onAbort: _abortAiRun,
-                onAttachFile: _pickLocalContextFiles,
-                onRemoveContextFile: (id) => setState(() => _contextFiles.removeWhere((f) => f.id == id)),
-                onNewChat: _startNewNativeChat,
-                onSelectChatSession: _selectSavedChat,
-                onDeleteChatSession: _deleteSavedChat,
-                onOpenProviderSettings: () => setState(() => _tabIndex = 3),
-                onOpenGeminiLoginWeb: () => setState(() {
-                  _aiWebSurface = 0;
-                  _showRawAiWebOverlay = true;
-                }),
-                onOpenAgyRemoteWeb: () => setState(() {
-                  _aiWebSurface = 1;
-                  _showRawAiWebOverlay = true;
-                }),
-                onLogout: _handleLogout,
-                onCopyText: (txt) {
-                  if (txt.isNotEmpty) _showSnack('Disalin ke clipboard.');
-                },
-                onOpenUrl: (url) {
-                  if (EldiruSafetyGuards.isGroupSelectionActivity(url)) {
-                    _showSnack(
-                      'Modul pemilihan kelompok dilindungi Group Selection Guard — buka manual lewat Web Eldiru.',
-                      isError: true,
-                    );
-                    setState(() {
-                      _tabIndex = 2;
-                      _currentEldiruUrl = url;
-                    });
-                    _eldiruWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
-                    return;
-                  }
-                  if (url.contains('eldiru.unsoed.ac.id')) {
-                    setState(() {
-                      _tabIndex = 2;
-                      _currentEldiruUrl = url;
-                    });
-                    _eldiruWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
-                  } else {
-                    Clipboard.setData(ClipboardData(text: url));
-                    _showSnack('Tautan disalin: $url');
-                  }
-                },
-              ),
-            ),
-
-          // Slim Top Bar ONLY when user opens Login Web Gemini / Antigravity Remote overlay
-          if (_showRawAiWebOverlay)
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              height: 46,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  border: Border(bottom: BorderSide(color: AppColors.ink.withOpacity(0.08), width: 0.7)),
-                ),
-                child: Row(
-                  children: [
-                    IconButton(
-                      tooltip: 'Kembali ke Chat',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () => setState(() {
-                        _userDismissedGeminiLogin = true;
-                        _showRawAiWebOverlay = false;
-                      }),
-                      icon: const Icon(Icons.arrow_back_rounded, size: 20, color: AppColors.blueTop),
-                    ),
-                    const Spacer(),
-                    IconButton(
-                      tooltip: _aiWebSurface == 0 ? 'Buka AGY Remote' : 'Buka Gemini Web',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () => setState(() => _aiWebSurface = _aiWebSurface == 0 ? 1 : 0),
-                      icon: Icon(
-                        _aiWebSurface == 0 ? Icons.cloud_outlined : Icons.auto_awesome_rounded,
-                        size: 20,
-                        color: AppColors.blueTop,
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Reset Cookie & Muat Ulang',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: _resetGeminiWebSession,
-                      icon: const Icon(Icons.refresh_rounded, size: 20, color: AppColors.inkMuted),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-          // Live On-Device Skill Tool Execution Banner (for raw web overlay mode)
-          if (_showRawAiWebOverlay && _activeSkillToolBanner != null)
-            Positioned(
-              top: 52,
-              left: 14,
-              right: 14,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                decoration: BoxDecoration(
-                  color: AppColors.inkDark.withOpacity(0.92),
-                  borderRadius: BorderRadius.circular(999),
-                  boxShadow: AppColors.copilotCardShadow,
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _activeSkillToolBanner!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-        ],
-      ),
+    return GeminiChatView(
+      studentName: _studentName,
+      coursesCount: _courses.length,
+      ongoingCount: ongoingCount,
+      urgentCount: urgentCount,
+      contextFiles: _contextFiles,
+      messages: _chatMessages,
+      chatHistory: _chatHistory,
+      activeSessionId: _activeChatId,
+      promptController: _chatPromptCtrl,
+      isRunning: _chatRunning,
+      liveStatusText: _chatLiveStatus,
+      liveToolSteps: _liveToolSteps,
+      activeProvider: _aiConfig.provider,
+      activeProviderLabel: _aiConfig.provider.label,
+      onSendPrompt: (text) => _runNativeGeminiChat(text),
+      onAbort: _abortAiRun,
+      onAttachFile: _pickLocalContextFiles,
+      onRemoveContextFile: (id) => setState(() => _contextFiles.removeWhere((f) => f.id == id)),
+      onNewChat: _startNewNativeChat,
+      onSelectChatSession: _selectSavedChat,
+      onDeleteChatSession: _deleteSavedChat,
+      onOpenProviderSettings: () => setState(() => _tabIndex = 3),
+      onOpenGeminiLoginWeb: () => setState(() {
+        _aiWebSurface = 0;
+        _showRawAiWebOverlay = true;
+      }),
+      onOpenAgyRemoteWeb: () => setState(() {
+        _aiWebSurface = 1;
+        _showRawAiWebOverlay = true;
+      }),
+      onLogout: _handleLogout,
+      onCopyText: (txt) {
+        if (txt.isNotEmpty) _showSnack('Disalin ke clipboard.');
+      },
+      onOpenUrl: (url) {
+        if (EldiruSafetyGuards.isGroupSelectionActivity(url)) {
+          _showSnack(
+            'Modul pemilihan kelompok dilindungi Group Selection Guard — buka manual lewat Web Eldiru.',
+            isError: true,
+          );
+          setState(() {
+            _tabIndex = 2;
+            _currentEldiruUrl = url;
+          });
+          _eldiruWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
+          return;
+        }
+        if (url.contains('eldiru.unsoed.ac.id')) {
+          setState(() {
+            _tabIndex = 2;
+            _currentEldiruUrl = url;
+          });
+          _eldiruWebCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
+        } else {
+          Clipboard.setData(ClipboardData(text: url));
+          _showSnack('Tautan disalin: $url');
+        }
+      },
     );
   }
 
@@ -2269,7 +2448,14 @@ class _HomeShellState extends State<HomeShell> {
     }
     return InAppWebView(
       initialUrlRequest: URLRequest(url: WebUri(url)),
-      initialSettings: _buildPlatformWebViewSettings(),
+      initialSettings: _buildPlatformWebViewSettings(keepAliveInBackground: true),
+      initialUserScripts: UnmodifiableListView<UserScript>([
+        UserScript(
+          source: _aiKeepAliveUserScript,
+          injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+          forMainFrameOnly: false,
+        ),
+      ]),
       shouldOverrideUrlLoading: (ctrl, navigationAction) async {
         final uri = navigationAction.request.url;
         if (uri == null) return NavigationActionPolicy.ALLOW;
@@ -2384,6 +2570,9 @@ class _HomeShellState extends State<HomeShell> {
         );
       },
       onLoadStop: (ctrl, _) async {
+        if (_geminiMobileBridgeJs.isEmpty) {
+          _geminiMobileBridgeJs = await rootBundle.loadString('assets/js/gemini-web-mobile-bridge.js');
+        }
         if (_geminiMobileBridgeJs.isNotEmpty) {
           await ctrl.evaluateJavascript(source: _geminiMobileBridgeJs);
           await ctrl.evaluateJavascript(
@@ -2392,8 +2581,12 @@ class _HomeShellState extends State<HomeShell> {
           );
         }
         if (isGeminiSurface) {
-          await Future<void>.delayed(const Duration(milliseconds: 450));
-          await _checkGeminiWebAuthStatus(autoRedirectIfNotLoggedIn: _tabIndex == 1);
+          for (final waitMs in const [450, 1200, 1800]) {
+            await Future<void>.delayed(Duration(milliseconds: waitMs));
+            if (!mounted) return;
+            final reason = await _checkGeminiWebAuthStatus(autoRedirectIfNotLoggedIn: _tabIndex == 1);
+            if (reason != 'unverified' || _geminiWebLoggedIn) break;
+          }
         }
       },
     );
