@@ -46,6 +46,7 @@ class _HomeShellState extends State<HomeShell> {
     return InAppWebViewSettings(
       userAgent: isIos ? '' : _androidChromeUa,
       applicationNameForUserAgent: isIos ? _iosSafariAppName : '',
+      useShouldOverrideUrlLoading: true,
       javaScriptEnabled: true,
       incognito: false,
       cacheEnabled: true,
@@ -71,6 +72,7 @@ class _HomeShellState extends State<HomeShell> {
   bool _showRawAiWebOverlay = false;
   bool _geminiWebLoggedIn = false;
   bool _userDismissedGeminiLogin = false;
+  String? _programmaticAiUrl;
   bool _authenticated = false;
   bool _checkingAutoLogin = true;
   bool _isEldiruFullscreen = false;
@@ -2268,6 +2270,57 @@ class _HomeShellState extends State<HomeShell> {
     return InAppWebView(
       initialUrlRequest: URLRequest(url: WebUri(url)),
       initialSettings: _buildPlatformWebViewSettings(),
+      shouldOverrideUrlLoading: (ctrl, navigationAction) async {
+        final uri = navigationAction.request.url;
+        if (uri == null) return NavigationActionPolicy.ALLOW;
+        final urlStr = uri.toString();
+        final scheme = uri.scheme.toLowerCase();
+        final host = uri.host.toLowerCase();
+
+        // 1. Block custom app-opening schemes (googlegemini://, googleapp://, gemini://, itms-apps://, intent://)
+        //    and App Store / Play Store redirects so iOS NEVER kicks the user out to the native Gemini app!
+        final isWebScheme = scheme == 'http' || scheme == 'https' || scheme == 'about' || scheme == 'blob' || scheme == 'data';
+        final isStoreOrAppBounce = host.contains('apps.apple.com') ||
+            host.contains('itunes.apple.com') ||
+            host.contains('play.google.com') ||
+            host == 'goo.gle' ||
+            host.endsWith('.app.goo.gl');
+        if (!isWebScheme || isStoreOrAppBounce) {
+          if (isGeminiSurface) {
+            final fallback = _aiConfig.geminiWebUrl;
+            _programmaticAiUrl = fallback;
+            unawaited(ctrl.loadUrl(urlRequest: URLRequest(url: WebUri(fallback))));
+          }
+          return NavigationActionPolicy.CANCEL;
+        }
+
+        // 2. On iOS WKWebView, Universal Links (e.g., accounts.google.com -> https://gemini.google.com/app)
+        //    launch the installed native Gemini iPhone app if allowed directly.
+        //    Cancelling once and loading via programmatic ctrl.loadUrl() keeps it 100% inside WKWebView!
+        if (!kIsWeb &&
+            Platform.isIOS &&
+            isGeminiSurface &&
+            navigationAction.isForMainFrame &&
+            (navigationAction.request.method ?? 'GET').toUpperCase() == 'GET' &&
+            (host == 'gemini.google.com' || host.endsWith('.gemini.google.com'))) {
+          if (_programmaticAiUrl == urlStr) {
+            _programmaticAiUrl = null;
+            return NavigationActionPolicy.ALLOW;
+          }
+          _programmaticAiUrl = urlStr;
+          unawaited(
+            ctrl.loadUrl(
+              urlRequest: URLRequest(
+                url: uri,
+                headers: navigationAction.request.headers,
+              ),
+            ),
+          );
+          return NavigationActionPolicy.CANCEL;
+        }
+
+        return NavigationActionPolicy.ALLOW;
+      },
       onWebViewCreated: (ctrl) {
         onCreated(ctrl);
         ctrl.addJavaScriptHandler(
