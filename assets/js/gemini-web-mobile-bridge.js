@@ -321,6 +321,48 @@
     };
   };
 
+  window.__eldiruGeminiAuthStatus = function () {
+    const url = String(window.location.href || '');
+    const lowerUrl = url.toLowerCase();
+    if (
+      lowerUrl.includes('accounts.google.com') ||
+      lowerUrl.includes('/signin') ||
+      lowerUrl.includes('servicelogin') ||
+      lowerUrl.includes('support.google.com')
+    ) {
+      return { loggedIn: false, reason: 'auth_page', url };
+    }
+
+    const hasAccountAvatar = Boolean(
+      document.querySelector(
+        'a[aria-label*="Google Account" i], a[aria-label*="Akun Google" i], ' +
+          'button[aria-label*="Google Account" i], button[aria-label*="Akun Google" i], ' +
+          'img[src*="lh3.googleusercontent.com/a/"], img[src*="lh3.googleusercontent.com/ogw/"]'
+      )
+    );
+    if (hasAccountAvatar) {
+      return { loggedIn: true, reason: 'avatar_detected', url };
+    }
+
+    const signInEls = Array.from(
+      document.querySelectorAll('a[href*="accounts.google.com"], a[href*="ServiceLogin"], button, a')
+    );
+    const hasSignInBtn = signInEls.some((el) => {
+      if (!isVisible(el)) return false;
+      const href = String(el.getAttribute('href') || '').toLowerCase();
+      if (href.includes('accounts.google.com/servicelogin') || href.includes('accounts.google.com/v3/signin')) {
+        return true;
+      }
+      const txt = (el.textContent || '').trim().toLowerCase();
+      return txt === 'sign in' || txt === 'masuk' || txt === 'login';
+    });
+    if (hasSignInBtn) {
+      return { loggedIn: false, reason: 'signin_button_detected', url };
+    }
+
+    return { loggedIn: false, reason: 'unverified', url };
+  };
+
   window.__eldiruGeminiSolve = async function (payload) {
     abortRequested = false;
     const { solveId, prompt, attachments = [], timeoutMs = 200000 } = payload || {};

@@ -212,10 +212,17 @@ class _GeminiChatViewState extends State<GeminiChatView> with SingleTickerProvid
               // Context File Strip (only when PDF/PPTX/images are attached)
               if (widget.contextFiles.isNotEmpty) _buildContextStrip(),
 
-              // 1:1 Floating White "Ask Gemini" Capsule Composer
-              Padding(
-                padding: const EdgeInsets.only(bottom: 84),
-                child: _buildGeminiComposer(),
+              // 1:1 Floating White "Ask Gemini" Capsule Composer (respects iPhone Home Indicator + Split Nav Bar!)
+              Builder(
+                builder: (context) {
+                  final mq = MediaQuery.of(context);
+                  final keyboardOpen = mq.viewInsets.bottom > 20;
+                  final bottomClearance = keyboardOpen ? 6.0 : (94.0 + mq.padding.bottom);
+                  return Padding(
+                    padding: EdgeInsets.only(bottom: bottomClearance),
+                    child: _buildGeminiComposer(),
+                  );
+                },
               ),
             ],
           ),

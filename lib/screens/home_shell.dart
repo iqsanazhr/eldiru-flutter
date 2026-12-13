@@ -37,8 +37,27 @@ class HomeShell extends StatefulWidget {
 }
 
 class _HomeShellState extends State<HomeShell> {
-  static const String _cleanChromeUa =
-      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+  static const String _androidChromeUa =
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+  static const String _iosSafariAppName = 'Version/18.0 Mobile/15E148 Safari/604.1';
+
+  InAppWebViewSettings _buildPlatformWebViewSettings() {
+    final isIos = !kIsWeb && Platform.isIOS;
+    return InAppWebViewSettings(
+      userAgent: isIos ? '' : _androidChromeUa,
+      applicationNameForUserAgent: isIos ? _iosSafariAppName : '',
+      javaScriptEnabled: true,
+      incognito: false,
+      cacheEnabled: true,
+      databaseEnabled: true,
+      domStorageEnabled: true,
+      thirdPartyCookiesEnabled: true,
+      sharedCookiesEnabled: true,
+      clearCache: false,
+      clearSessionCache: false,
+      allowsInlineMediaPlayback: true,
+    );
+  }
   static const String _agyRemoteUrl = 'https://antigravity.google.com/remote';
   static const String _kLegacyGeminiCookiesKey = 'eldiru_gemini_web_cookies_v1';
   static const String _kGeminiCookieMigratedKey = 'eldiru_gemini_cookie_native_v2';
@@ -50,6 +69,8 @@ class _HomeShellState extends State<HomeShell> {
   int _tabIndex = 0; // 0 = Beranda Native, 1 = 1:1 Native Gemini Chat (background Gemini Web + Auto-Tool), 2 = Web Eldiru, 3 = AI & Konteks
   int _aiWebSurface = 0; // 0 = Gemini Web, 1 = Antigravity Remote
   bool _showRawAiWebOverlay = false;
+  bool _geminiWebLoggedIn = false;
+  bool _userDismissedGeminiLogin = false;
   bool _authenticated = false;
   bool _checkingAutoLogin = true;
   bool _isEldiruFullscreen = false;
@@ -218,9 +239,53 @@ class _HomeShellState extends State<HomeShell> {
     } catch (_) {}
   }
 
+  Future<void> _checkGeminiWebAuthStatus({bool autoRedirectIfNotLoggedIn = true}) async {
+    if (!widget.enableWebViews || kIsWeb || _aiConfig.provider == AiProviderType.geminiApi) return;
+    final ctrl = _geminiWebCtrl;
+    if (ctrl == null) return;
+    try {
+      if (_geminiMobileBridgeJs.isNotEmpty) {
+        await ctrl.evaluateJavascript(source: _geminiMobileBridgeJs);
+      }
+      final raw = await ctrl.evaluateJavascript(
+        source: 'JSON.stringify(window.__eldiruGeminiAuthStatus ? window.__eldiruGeminiAuthStatus() : null)',
+      );
+      if (raw is! String || raw.isEmpty || raw == 'null') return;
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      final isLoggedIn = data['loggedIn'] == true;
+      if (!mounted) return;
+
+      if (isLoggedIn) {
+        final wasOverlayLogin = _showRawAiWebOverlay && _aiWebSurface == 0 && !_geminiWebLoggedIn;
+        setState(() {
+          _geminiWebLoggedIn = true;
+          _userDismissedGeminiLogin = false;
+          if (wasOverlayLogin) _showRawAiWebOverlay = false;
+        });
+        if (wasOverlayLogin) {
+          _showSnack('Akun Google Gemini Web terhubung!');
+        }
+      } else {
+        setState(() {
+          _geminiWebLoggedIn = false;
+          if (autoRedirectIfNotLoggedIn && !_userDismissedGeminiLogin && _tabIndex == 1) {
+            _aiWebSurface = 0;
+            _showRawAiWebOverlay = true;
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
   Future<void> _resetGeminiWebSession() async {
     if (!widget.enableWebViews || kIsWeb) return;
     try {
+      if (mounted) {
+        setState(() {
+          _geminiWebLoggedIn = false;
+          _userDismissedGeminiLogin = false;
+        });
+      }
       final cm = CookieManager.instance();
       for (final origin in const [
         'https://gemini.google.com',
@@ -1744,9 +1809,22 @@ class _HomeShellState extends State<HomeShell> {
                   ? 'Buka Eldiru Skill Bridge (Hubungkan Gemini ke Eldiru)'
                   : 'Buka Web Eldiru Fullscreen (Cookies Sama)'),
           onTabSelected: (i) {
-            setState(() => _tabIndex = i);
+            setState(() {
+              _tabIndex = i;
+              if (i == 1 &&
+                  widget.enableWebViews &&
+                  !kIsWeb &&
+                  _aiConfig.provider != AiProviderType.geminiApi &&
+                  !_geminiWebLoggedIn &&
+                  !_userDismissedGeminiLogin) {
+                _aiWebSurface = 0;
+                _showRawAiWebOverlay = true;
+              }
+            });
             if (i == 0 && _courses.isEmpty && _portalService.hasSession) {
               _loadAcademicOverview();
+            } else if (i == 1) {
+              unawaited(_checkGeminiWebAuthStatus(autoRedirectIfNotLoggedIn: true));
             }
           },
           onPrimaryActionTap: () {
@@ -1845,8 +1923,9 @@ class _HomeShellState extends State<HomeShell> {
 
   Widget _buildPortalWebViewTab({bool fullscreen = false}) {
     final radius = fullscreen ? 0.0 : 22.0;
+    final bottomInset = MediaQuery.of(context).padding.bottom;
     return Padding(
-      padding: fullscreen ? EdgeInsets.zero : const EdgeInsets.fromLTRB(12, 0, 12, 92),
+      padding: fullscreen ? EdgeInsets.zero : EdgeInsets.fromLTRB(12, 0, 12, 92 + bottomInset),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(radius),
         child: Container(
@@ -1860,18 +1939,7 @@ class _HomeShellState extends State<HomeShell> {
               if (widget.enableWebViews && !kIsWeb)
                 InAppWebView(
                   initialUrlRequest: URLRequest(url: WebUri(_currentEldiruUrl)),
-                  initialSettings: InAppWebViewSettings(
-                    userAgent: _cleanChromeUa,
-                    javaScriptEnabled: true,
-                    incognito: false,
-                    cacheEnabled: true,
-                    databaseEnabled: true,
-                    domStorageEnabled: true,
-                    thirdPartyCookiesEnabled: true,
-                    sharedCookiesEnabled: true,
-                    clearCache: false,
-                    clearSessionCache: false,
-                  ),
+                  initialSettings: _buildPlatformWebViewSettings(),
                   onWebViewCreated: (ctrl) {
                     _eldiruWebCtrl = ctrl;
                     ctrl.addJavaScriptHandler(
@@ -2003,7 +2071,10 @@ class _HomeShellState extends State<HomeShell> {
           // Background Live Persistent Engine (stays mounted so Chromium JS bridge runs silently)
           Positioned.fill(
             child: Padding(
-              padding: EdgeInsets.only(top: _showRawAiWebOverlay ? 46 : 0, bottom: 84),
+              padding: EdgeInsets.only(
+                top: _showRawAiWebOverlay ? 46 : 0,
+                bottom: 84 + MediaQuery.of(context).padding.bottom,
+              ),
               child: IndexedStack(
                 index: _aiWebSurface,
                 children: [
@@ -2012,12 +2083,14 @@ class _HomeShellState extends State<HomeShell> {
                     placeholderText:
                         'Gemini Web Engine (gemini.google.com/app)\nLogin sekali akun Google di sini — lalu kembali ke Chat Gemini 1:1.',
                     onCreated: (ctrl) => _geminiWebCtrl = ctrl,
+                    isGeminiSurface: true,
                   ),
                   _buildAiWebSurfaceView(
                     url: _agyRemoteUrl,
                     placeholderText:
                         'Antigravity Remote Cloud (antigravity.google.com/remote)\nRemote Conversations langsung di Cloud Google dengan akun Google yang sama.',
                     onCreated: (ctrl) => _agyRemoteWebCtrl = ctrl,
+                    isGeminiSurface: false,
                   ),
                 ],
               ),
@@ -2107,7 +2180,10 @@ class _HomeShellState extends State<HomeShell> {
                     IconButton(
                       tooltip: 'Kembali ke Chat',
                       visualDensity: VisualDensity.compact,
-                      onPressed: () => setState(() => _showRawAiWebOverlay = false),
+                      onPressed: () => setState(() {
+                        _userDismissedGeminiLogin = true;
+                        _showRawAiWebOverlay = false;
+                      }),
                       icon: const Icon(Icons.arrow_back_rounded, size: 20, color: AppColors.blueTop),
                     ),
                     const Spacer(),
@@ -2175,6 +2251,7 @@ class _HomeShellState extends State<HomeShell> {
     required String url,
     required String placeholderText,
     required ValueChanged<InAppWebViewController> onCreated,
+    bool isGeminiSurface = false,
   }) {
     if (!widget.enableWebViews || kIsWeb) {
       return Center(
@@ -2190,18 +2267,7 @@ class _HomeShellState extends State<HomeShell> {
     }
     return InAppWebView(
       initialUrlRequest: URLRequest(url: WebUri(url)),
-      initialSettings: InAppWebViewSettings(
-        userAgent: _cleanChromeUa,
-        javaScriptEnabled: true,
-        incognito: false,
-        cacheEnabled: true,
-        databaseEnabled: true,
-        domStorageEnabled: true,
-        thirdPartyCookiesEnabled: true,
-        sharedCookiesEnabled: true,
-        clearCache: false,
-        clearSessionCache: false,
-      ),
+      initialSettings: _buildPlatformWebViewSettings(),
       onWebViewCreated: (ctrl) {
         onCreated(ctrl);
         ctrl.addJavaScriptHandler(
@@ -2271,6 +2337,10 @@ class _HomeShellState extends State<HomeShell> {
             source:
                 'window.__eldiruSkillSetAutoWatch && window.__eldiruSkillSetAutoWatch(${_eldiruSkillAutoWatch ? "true" : "false"});',
           );
+        }
+        if (isGeminiSurface) {
+          await Future<void>.delayed(const Duration(milliseconds: 450));
+          await _checkGeminiWebAuthStatus(autoRedirectIfNotLoggedIn: _tabIndex == 1);
         }
       },
     );
@@ -2526,8 +2596,9 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Widget _buildAiSettingsTab() {
+    final bottomInset = MediaQuery.of(context).padding.bottom;
     return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 0, 14, 104),
+      padding: EdgeInsets.fromLTRB(14, 0, 14, 104 + bottomInset),
       children: [
         _buildCard(
           child: Column(

@@ -152,7 +152,7 @@ class _EldiruDashboardViewState extends State<EldiruDashboardView> {
       onRefresh: () async => widget.onRefresh(),
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 114),
+        padding: EdgeInsets.fromLTRB(16, 10, 16, 114 + MediaQuery.of(context).padding.bottom),
         children: [
           // 1. Atmospheric Floating Hero Greeting (directly on Cobalt backdrop)
           _buildHeroRow(),
